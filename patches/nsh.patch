@@ -1,0 +1,415 @@
+diff --git a/crates/nsh-core/src/bench_prof.rs b/crates/nsh-core/src/bench_prof.rs
+new file mode 100644
+index 0000000..9fda720
+--- /dev/null
++++ b/crates/nsh-core/src/bench_prof.rs
+@@ -0,0 +1,170 @@
++//! ui-renderers-benchmark instrumentation (not part of NSH): exclusive per-phase time and heap
++//! use on the thread that runs each phase.
++//!
++//! A phase scope charges the time (and, in memory runs, the bytes this thread allocated and kept)
++//! since the last switch to the phase on top of this thread's stack, so nested scopes are
++//! exclusive: text typeset inside layout counts as text, not layout. Memory comes from the
++//! benchmark's `libxbmem.dylib` (`xb_mem_thread`, found with dlsym); without it only time is
++//! charged.
++#![allow(missing_docs)]
++
++use std::{
++    cell::{Cell, RefCell},
++    ffi::{c_char, c_void},
++    sync::{
++        OnceLock,
++        atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
++    },
++    time::Instant,
++};
++
++/// Engine thread: the commit's app code and the core's component rendering (tree build/update).
++pub const TREE: usize = 0;
++/// Engine thread: resolving classes and styles.
++pub const STYLE: usize = 1;
++/// Engine thread: CoreText typesetting (the text engine's prepare, measure, layout, lines).
++pub const TEXT: usize = 2;
++/// Engine thread: flexbox/grid layout (Taffy) and frames.
++pub const LAYOUT: usize = 3;
++/// Engine thread: after layout: culling, lists, text and view mount items (the diff).
++pub const PREP: usize = 4;
++/// Main thread: applying mount items to NSViews and layers.
++pub const APPLY: usize = 5;
++/// Main thread: Core Animation's commit of the batch (layout, the layers' drawing, encoding).
++pub const CA_COMMIT: usize = 6;
++/// Main thread: the text engine called there.
++pub const TEXT_MAIN: usize = 7;
++pub const N: usize = 8;
++
++pub static NS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
++pub static ALLOC: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
++pub static KEPT: [AtomicI64; N] = [const { AtomicI64::new(0) }; N];
++pub static CALLS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
++
++/// A batch was applied and Core Animation has not committed it yet.
++pub static BATCH_UNCOMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// Batches the main thread applied, and when the Core Animation commit after the last one ended
++/// (ns since `epoch()`).
++pub static BATCHES_APPLIED: AtomicU64 = AtomicU64::new(0);
++pub static LAST_APPLIED_NS: AtomicU64 = AtomicU64::new(0);
++/// Engine commits that produced a batch.
++pub static COMMITS: AtomicU64 = AtomicU64::new(0);
++/// Engine → main thread hop: summed wait of applied batches.
++pub static HOP_NS: AtomicU64 = AtomicU64::new(0);
++
++pub fn epoch() -> Instant {
++    static E: OnceLock<Instant> = OnceLock::new();
++    *E.get_or_init(Instant::now)
++}
++
++pub fn now_ns() -> u64 {
++    epoch().elapsed().as_nanos() as u64
++}
++
++type ThreadFn = unsafe extern "C" fn(*mut u64, *mut u64, *mut u64);
++
++unsafe extern "C" {
++    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
++    fn pthread_main_np() -> i32;
++}
++
++fn probe() -> Option<ThreadFn> {
++    static F: OnceLock<Option<ThreadFn>> = OnceLock::new();
++    *F.get_or_init(|| {
++        // SAFETY: dlsym of a C function the benchmark's probe exports with this signature.
++        unsafe {
++            let p = dlsym(-2isize as *mut c_void, c"xb_mem_thread".as_ptr());
++            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, ThreadFn>(p))
++        }
++    })
++}
++
++fn mem() -> (u64, u64) {
++    match probe() {
++        Some(f) => {
++            let (mut a, mut fr, mut b) = (0, 0, 0);
++            // SAFETY: the probe writes three u64s.
++            unsafe { f(&mut a, &mut fr, &mut b) };
++            (a, fr)
++        }
++        None => (0, 0),
++    }
++}
++
++struct Local {
++    stack: Vec<usize>,
++    at: Instant,
++    alloc: u64,
++    freed: u64,
++}
++
++thread_local! {
++    static LOCAL: RefCell<Local> = RefCell::new(Local { stack: Vec::new(), at: Instant::now(), alloc: 0, freed: 0 });
++    static MAIN: Cell<i8> = const { Cell::new(-1) };
++}
++
++fn on_main() -> bool {
++    MAIN.with(|m| {
++        if m.get() < 0 {
++            // SAFETY: plain libc call.
++            m.set(unsafe { pthread_main_np() } as i8);
++        }
++        m.get() == 1
++    })
++}
++
++fn charge(l: &mut Local) {
++    let now = Instant::now();
++    let (a, f) = mem();
++    if let Some(&top) = l.stack.last() {
++        NS[top].fetch_add((now - l.at).as_nanos() as u64, Relaxed);
++        if probe().is_some() {
++            let da = a.saturating_sub(l.alloc);
++            let df = f.saturating_sub(l.freed);
++            ALLOC[top].fetch_add(da, Relaxed);
++            KEPT[top].fetch_add(da as i64 - df as i64, Relaxed);
++        }
++    }
++    l.at = now;
++    l.alloc = a;
++    l.freed = f;
++}
++
++/// Charges what follows (until dropped) to `phase` on this thread.
++pub struct Scope(());
++
++pub fn scope(phase: usize) -> Scope {
++    let phase = if phase == TEXT && on_main() { TEXT_MAIN } else { phase };
++    LOCAL.with_borrow_mut(|l| {
++        charge(l);
++        l.stack.push(phase);
++    });
++    CALLS[phase].fetch_add(1, Relaxed);
++    Scope(())
++}
++
++impl Drop for Scope {
++    fn drop(&mut self) {
++        LOCAL.with_borrow_mut(|l| {
++            charge(l);
++            l.stack.pop();
++        });
++    }
++}
++
++#[derive(Debug, Clone, Copy, Default)]
++pub struct Phase {
++    pub ns: u64,
++    pub alloc: u64,
++    pub kept: i64,
++    pub calls: u64,
++}
++
++pub fn snapshot() -> [Phase; N] {
++    std::array::from_fn(|i| Phase {
++        ns: NS[i].load(Relaxed),
++        alloc: ALLOC[i].load(Relaxed),
++        kept: KEPT[i].load(Relaxed),
++        calls: CALLS[i].load(Relaxed),
++    })
++}
+diff --git a/crates/nsh-core/src/core/classes.rs b/crates/nsh-core/src/core/classes.rs
+index 2231933..92d609b 100644
+--- a/crates/nsh-core/src/core/classes.rs
++++ b/crates/nsh-core/src/core/classes.rs
+@@ -891,6 +891,7 @@ impl<M: TextEngine> Core<M> {
+     /// The view style of `key` as platforms take it: fractional
+     /// translations resolved, its parent's perspective composed in.
+     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
++        let _p = crate::bench_prof::scope(crate::bench_prof::STYLE);
+         let node = &self.nodes[key as usize];
+         let mut style = node.mounted_view_style();
+         let parent = node.parent;
+@@ -1160,6 +1161,7 @@ impl<M: TextEngine> Core<M> {
+         names: Option<Box<str>>,
+         list: Option<Vec<Box<str>>>,
+     ) {
++        let _p = crate::bench_prof::scope(crate::bench_prof::STYLE);
+         let node = &mut self.nodes[key as usize];
+         let current = node.class_names.get_or_insert_default();
+         if let Some(n) = names {
+@@ -1208,6 +1210,7 @@ impl<M: TextEngine> Core<M> {
+     /// Sets the resolved classes of `key` (a Rust component's styles go
+     /// straight here).
+     pub(super) fn set_class_list(&mut self, key: Key, classes: Option<std::rc::Rc<ClassList>>) {
++        let _p = crate::bench_prof::scope(crate::bench_prof::STYLE);
+         let state_rules = self.nodes[key as usize]
+             .parts
+             .as_deref_mut()
+@@ -1493,6 +1496,7 @@ impl<M: TextEngine> Core<M> {
+     /// Restyles the children whose position moved, of each parent queued
+     /// since ([`Core::queue_positions`]).
+     pub(super) fn flush_positions(&mut self) {
++        let _p = crate::bench_prof::scope(crate::bench_prof::STYLE);
+         if self.position_parents.is_empty() {
+             return;
+         }
+@@ -1803,6 +1807,7 @@ impl<M: TextEngine> Core<M> {
+ 
+     /// Resolves `key`'s style from its classes and inline style.
+     pub(super) fn restyle(&mut self, key: Key) {
++        let _p = crate::bench_prof::scope(crate::bench_prof::STYLE);
+         self.restyle_at(key, None);
+     }
+ 
+diff --git a/crates/nsh-core/src/core/components.rs b/crates/nsh-core/src/core/components.rs
+index c1dd7fd..7e31820 100644
+--- a/crates/nsh-core/src/core/components.rs
++++ b/crates/nsh-core/src/core/components.rs
+@@ -3852,6 +3852,7 @@ impl<M: TextEngine> Core<M> {
+         old: Classes,
+         user: Option<std::rc::Rc<ClassList>>,
+     ) -> Classes {
++        let _p = crate::bench_prof::scope(crate::bench_prof::STYLE);
+         let own = if style == old_style {
+             old.0.clone()
+         } else if style.is_empty() {
+diff --git a/crates/nsh-core/src/core/mod.rs b/crates/nsh-core/src/core/mod.rs
+index b259da1..9a3a7b1 100644
+--- a/crates/nsh-core/src/core/mod.rs
++++ b/crates/nsh-core/src/core/mod.rs
+@@ -3717,7 +3717,10 @@ impl<M: TextEngine> Core<M> {
+             self.sync_scrollbars();
+         }
+         // The views' patches and the views to make first.
+-        self.render_components();
++        {
++            let _p = crate::bench_prof::scope(crate::bench_prof::TREE);
++            self.render_components();
++        }
+         // The children that moved, the app's and those the components just
+         // placed, styled at their places before anything reads their styles
+         // (`position: fixed`, the color they pass on).
+@@ -3769,9 +3772,14 @@ impl<M: TextEngine> Core<M> {
+         if !self.relators.is_empty() {
+             self.sync_relations();
+         }
+-        self.flush_dirty();
++        {
++            let _p = crate::bench_prof::scope(crate::bench_prof::PREP);
++            self.flush_dirty();
++        }
+         let relayout = self.needs_layout;
++        let _prep_after = std::cell::Cell::new(None::<crate::bench_prof::Scope>);
+         if relayout {
++            let _p = crate::bench_prof::scope(crate::bench_prof::LAYOUT);
+             self.needs_layout = false;
+             let settling = std::mem::take(&mut self.resize_settling);
+             let anchors = if settling || self.measure_cache.resizing.is_some() {
+@@ -3807,6 +3815,7 @@ impl<M: TextEngine> Core<M> {
+         }
+         // Placeholders sized again are laid out again, in another round,
+         // before culling looks at them.
++        _prep_after.set(Some(crate::bench_prof::scope(crate::bench_prof::PREP)));
+         let sized = relayout && !self.placeholders.is_empty() && self.size_placeholders();
+         if sized {
+             self.cull_dirty = true;
+@@ -9213,6 +9222,7 @@ impl<M: TextEngine> Core<M> {
+     /// Only layout-relevant changes invalidate measurement and layout; a
+     /// color change keeps both and just needs a new final layout.
+     fn rebuild_text(&mut self, key: Key) -> bool {
++        let _p = crate::bench_prof::scope(crate::bench_prof::TEXT);
+         // Far down a scroll view's content, with no view yet: estimated
+         // until it comes near (`cull.rs`).
+         let deferred = !self.nodes[key as usize].created && self.cull_scope(key).is_some();
+diff --git a/crates/nsh-core/src/lib.rs b/crates/nsh-core/src/lib.rs
+index 5c3ec08..7617857 100644
+--- a/crates/nsh-core/src/lib.rs
++++ b/crates/nsh-core/src/lib.rs
+@@ -11,6 +11,8 @@
+ mod byte_size;
+ pub use byte_size::ByteSize;
+ pub mod access;
++#[doc(hidden)]
++pub mod bench_prof;
+ pub mod animation;
+ pub mod audio;
+ pub mod canvas;
+diff --git a/crates/nsh-engine/src/lib.rs b/crates/nsh-engine/src/lib.rs
+index 75e82a9..702c8cf 100644
+--- a/crates/nsh-engine/src/lib.rs
++++ b/crates/nsh-engine/src/lib.rs
+@@ -2809,6 +2809,7 @@ impl<M: TextEngine + 'static> Driver<M> {
+                 eval_us
+             }
+             App::Rust(root) => {
++                let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TREE);
+                 driver.state.core.mount_root(root);
+                 0
+             }
+@@ -3985,6 +3986,7 @@ impl<M: TextEngine> State<M> {
+     }
+ 
+     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TREE);
+         let start = Instant::now();
+         let mut merged: Option<MountBatch> = None;
+         let mut commits = 0;
+@@ -4689,6 +4691,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
+         }
+         // The components' listeners hear it, then JS's.
+         Message::HostEvent(name, data) | Message::CallerEvent(name, data) => {
++            let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TREE);
+             state.core.host_event(&name, &data);
+             if let Some(script) = script {
+                 script.host_event(&name, data);
+diff --git a/crates/nsh-platform-macos/src/surface.rs b/crates/nsh-platform-macos/src/surface.rs
+index cb6055b..c76c270 100644
+--- a/crates/nsh-platform-macos/src/surface.rs
++++ b/crates/nsh-platform-macos/src/surface.rs
+@@ -917,7 +917,12 @@ impl Surface {
+ 
+     fn apply(self: &Rc<Self>, batch: &MountBatch) {
+         self.applying.set(true);
+-        self.apply_batch(batch);
++        {
++            let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::APPLY);
++            self.apply_batch(batch);
++        }
++        nsh_core::bench_prof::BATCHES_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        nsh_core::bench_prof::BATCH_UNCOMMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
+         self.applying.set(false);
+         // Messages that arrived during a nested run loop: on the main
+         // queue's next turn, after the rest of what applied this batch.
+@@ -1613,7 +1618,14 @@ pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
+     CATransaction::begin();
+     CATransaction::setDisableActions(true);
+     let r = f();
+-    CATransaction::commit();
++    {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::CA_COMMIT);
++        CATransaction::commit();
++    }
++    if nsh_core::bench_prof::BATCH_UNCOMMITTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
++        nsh_core::bench_prof::LAST_APPLIED_NS
++            .store(nsh_core::bench_prof::now_ns(), std::sync::atomic::Ordering::Relaxed);
++    }
+     r
+ }
+ 
+diff --git a/crates/nsh-platform-macos/src/text.rs b/crates/nsh-platform-macos/src/text.rs
+index 27d844a..b25e4e7 100644
+--- a/crates/nsh-platform-macos/src/text.rs
++++ b/crates/nsh-platform-macos/src/text.rs
+@@ -1161,6 +1161,7 @@ impl TextEngine for CoreTextEngine {
+     type Prepared = Prepared;
+ 
+     fn prepare(&self, text: &AttributedText) -> Prepared {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TEXT);
+         self.prepare_aligned(text, &nsh_core::AttachmentAlignments::default())
+     }
+ 
+@@ -1169,6 +1170,7 @@ impl TextEngine for CoreTextEngine {
+         text: &AttributedText,
+         alignments: &nsh_core::AttachmentAlignments,
+     ) -> Prepared {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TEXT);
+         let string = self.attributed_string(text, alignments);
+         let attributed: &CFAttributedString = &string;
+         // SAFETY: a valid attributed string.
+@@ -1211,6 +1213,7 @@ impl TextEngine for CoreTextEngine {
+     }
+ 
+     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TEXT);
+         let _typesetting = prepared
+             .typesetting
+             .lock()
+@@ -1241,6 +1244,7 @@ impl TextEngine for CoreTextEngine {
+     }
+ 
+     fn first_baseline(&self, prepared: &Prepared, width: Points) -> Option<Points> {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TEXT);
+         // Typeset at the size it measures `width` wide, as the text is laid
+         // out: its first line's origin is its baseline, from the box's
+         // bottom.
+@@ -1260,6 +1264,7 @@ impl TextEngine for CoreTextEngine {
+     }
+ 
+     fn layout(&self, prepared: &Prepared, size: Size<Points>) -> TextLayout {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TEXT);
+         let layout = CoreTextLayout {
+             laid: std::sync::OnceLock::new(),
+             framesetter: prepared.framesetter.clone(),
+@@ -1283,6 +1288,7 @@ impl TextEngine for CoreTextEngine {
+     }
+ 
+     fn attachments(&self, layout: &TextLayout) -> Vec<Option<Point<Points>>> {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TEXT);
+         layout
+             .downcast::<CoreTextLayout>()
+             .map_or_else(Vec::new, |l| {
+@@ -1294,6 +1300,7 @@ impl TextEngine for CoreTextEngine {
+     }
+ 
+     fn lines(&self, layout: &TextLayout) -> Vec<nsh_core::TextLine> {
++        let _p = nsh_core::bench_prof::scope(nsh_core::bench_prof::TEXT);
+         let Some(layout) = layout.downcast::<CoreTextLayout>() else {
+             return Vec::new();
+         };

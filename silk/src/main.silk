@@ -16,6 +16,7 @@ import silk.collections.list { List }
 import silk.concurrency.thread { Concurrent, Transferable }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
+import silk.core.ownership { Copy }
 import silk.core.result { Result }
 import silk.io.writer_native { StderrWriter }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -49,6 +50,118 @@ const INITIAL_MESSAGES: usize = 1000
 const SCROLL_FRAMES: usize = 30
 const STREAM_FRAMES: usize = 30
 
+// ---------- Memory runs: memprobe/libxbmem.dylib through native/xbmem_shim.c ----------
+//
+// Every `<phase>_ms` gets `<phase>_alloc_kb` (bytes the phase allocated on its thread) and
+// `<phase>_kept_kb` (allocated − freed by that thread during the phase). Silk's heap is the
+// probe's malloc counters plus its anonymous-mmap counters: the system allocator maps pages of
+// its own for blocks of 256 KiB or more. Those count at their reserved size, most of it never
+// touched (a list's spare capacity), so Silk also reports `<phase>_footprint_kb`: the growth of
+// the process' physical footprint over the phase (pages actually dirtied, by any thread).
+
+unsafe extern "C" fn xb_shim_enabled() -> u32
+unsafe extern "C" fn xb_shim_thread(allocated: *mut u64, freed: *mut u64) -> ()
+unsafe extern "C" fn xb_shim_footprint() -> f64
+unsafe extern "C" fn xb_shim_process(live: *mut f64, peak: *mut f64, mapped: *mut f64, allocated: *mut f64, footprint: *mut f64, footprintPeak: *mut f64) -> ()
+
+fn memOn() -> bool {
+  return unsafe xb_shim_enabled() != 0
+}
+
+struct MemMark {
+  allocated: u64,
+  freed: u64,
+  footprint: f64,
+}
+
+impl Copy for MemMark {}
+
+fn memMark() -> MemMark {
+  let mut allocated: u64 = 0
+  let mut freed: u64 = 0
+  unsafe xb_shim_thread(Pointer.fromMutRef(&mut allocated), Pointer.fromMutRef(&mut freed))
+  return MemMark { allocated: allocated, freed: freed, footprint: unsafe xb_shim_footprint() }
+}
+
+/// Bytes allocated / kept over a span (kept may be negative), and the footprint's growth.
+struct Mem {
+  alloc: f64,
+  kept: f64,
+  footprint: f64,
+}
+
+impl Copy for Mem {}
+
+fn memZero() -> Mem {
+  return Mem { alloc: 0.0, kept: 0.0, footprint: 0.0 }
+}
+
+fn memSince(m: MemMark) -> Mem {
+  let n = memMark()
+  let a = u64.toF64(n.allocated - m.allocated)
+  return Mem { alloc: a, kept: a - u64.toF64(n.freed - m.freed), footprint: n.footprint - m.footprint }
+}
+
+fn memAdd(a: Mem, b: Mem) -> Mem {
+  return Mem { alloc: a.alloc + b.alloc, kept: a.kept + b.kept, footprint: a.footprint + b.footprint }
+}
+
+fn memSub(a: Mem, b: Mem) -> Mem {
+  return Mem { alloc: f64.max(a.alloc - b.alloc, 0.0), kept: a.kept - b.kept, footprint: a.footprint - b.footprint }
+}
+
+/// Process readings in bytes (zeros outside memory runs).
+struct Proc {
+  live: f64,
+  peak: f64,
+  mapped: f64,
+  allocated: f64,
+  footprint: f64,
+  footprintPeak: f64,
+}
+
+impl Copy for Proc {}
+
+fn procRead() -> Proc {
+  let mut p = Proc { live: 0.0, peak: 0.0, mapped: 0.0, allocated: 0.0, footprint: 0.0, footprintPeak: 0.0 }
+  unsafe xb_shim_process(
+    Pointer.fromMutRef(&mut p.live),
+    Pointer.fromMutRef(&mut p.peak),
+    Pointer.fromMutRef(&mut p.mapped),
+    Pointer.fromMutRef(&mut p.allocated),
+    Pointer.fromMutRef(&mut p.footprint),
+    Pointer.fromMutRef(&mut p.footprintPeak),
+  )
+  return p
+}
+
+/// Process-wide heap over a span (all threads).
+fn procSince(a: Proc) -> Mem {
+  let b = procRead()
+  return Mem { alloc: b.allocated - a.allocated, kept: b.live - a.live, footprint: b.footprint - a.footprint }
+}
+
+const MB: f64 = 1048576.0
+
+effect fn printMem(on: bool, key: string, m: Mem, n: f64) -> () {
+  if on {
+    StderrWriter.print("    \"{}_alloc_kb\": {},\n", &.(key, m.alloc / 1024.0 / n))
+    StderrWriter.print("    \"{}_kept_kb\": {},\n", &.(key, m.kept / 1024.0 / n))
+    StderrWriter.print("    \"{}_footprint_kb\": {},\n", &.(key, m.footprint / 1024.0 / n))
+  }
+}
+
+/// The section totals: heap (malloc + mapped) live and peak, mapped live, footprint and its peak.
+effect fn printTotals(on: bool, p: Proc) -> () {
+  if on {
+    StderrWriter.print("    \"heap_live_mb\": {},\n", &.(p.live / MB))
+    StderrWriter.print("    \"heap_peak_mb\": {},\n", &.(p.peak / MB))
+    StderrWriter.print("    \"heap_mapped_mb\": {},\n", &.(p.mapped / MB))
+    StderrWriter.print("    \"footprint_mb\": {},\n", &.(p.footprint / MB))
+    StderrWriter.print("    \"footprint_peak_mb\": {},\n", &.(p.footprintPeak / MB))
+  }
+}
+
 // ---------- Nanosecond monotonic clock & custom Tracer ----------
 
 effect fn nowNs() -> u64 {
@@ -77,6 +190,9 @@ struct ProfState {
   depth: usize,
   ns: [u64; 10],
   calls: [u64; 10],
+  memOn: bool,
+  stackMem: [MemMark; 64],
+  mem: [Mem; 10],
 }
 
 impl ProfState {
@@ -87,6 +203,9 @@ impl ProfState {
       depth: 0,
       ns: [0; 10],
       calls: [0; 10],
+      memOn: memOn(),
+      stackMem: [MemMark { allocated: 0, freed: 0, footprint: 0.0 }; 64],
+      mem: [memZero(); 10],
     }
   }
 
@@ -95,6 +214,7 @@ impl ProfState {
     while i < BUCKET_COUNT {
       self.ns[i] = 0
       self.calls[i] = 0
+      self.mem[i] = memZero()
       i = i + 1
     }
     self.depth = 0
@@ -140,6 +260,7 @@ impl Tracer for BenchTracer {
     if s.depth < 64 {
       s.stackBucket[s.depth] = b
       if b != B_NONE {
+        if s.memOn { s.stackMem[s.depth] = memMark() }
         s.stackStart[s.depth] = run nowNs()
       } else {
         s.stackStart[s.depth] = 0
@@ -159,6 +280,7 @@ impl Tracer for BenchTracer {
         let elapsed = now - s.stackStart[s.depth]
         s.ns[b] = s.ns[b] + elapsed
         s.calls[b] = s.calls[b] + 1
+        if s.memOn { s.mem[b] = memAdd(s.mem[b], memSince(s.stackMem[s.depth])) }
       }
     }
   }
@@ -484,6 +606,9 @@ struct GpuSums {
   submitted: u64,
   rescrolled: u64,
   vsyncMisses: u64,
+  submitMem: Mem,
+  prepareMem: Mem,
+  encodeMem: Mem,
 }
 
 impl GpuSums {
@@ -499,6 +624,9 @@ impl GpuSums {
       submitted: 0,
       rescrolled: 0,
       vsyncMisses: 0,
+      submitMem: memZero(),
+      prepareMem: memZero(),
+      encodeMem: memZero(),
     }
   }
 }
@@ -560,6 +688,7 @@ effect fn show(shown: &mut Shown, tree: &mut Tree<'_>, keptBefore: u64, scrollsK
   let unchanged = shown.submitted > 0 && kept && engine.pendingUploads().entries().length == 0
     && deviceWidth == shown.lastWidth && deviceHeight == shown.lastHeight
   let before = shown.renderer.report().frames
+  let m0 = memMark()
   let s0 = run nowNs()
   let mut drawn = true
   if unchanged {
@@ -591,12 +720,15 @@ effect fn show(shown: &mut Shown, tree: &mut Tree<'_>, keptBefore: u64, scrollsK
   tree.clearUploads()
   let s1 = run nowNs()
   shown.sums.submitNs = shown.sums.submitNs + (s1 - s0)
+  shown.sums.submitMem = memAdd(shown.sums.submitMem, memSince(m0))
   if !drawn {
     return s1
   }
   let report = run shown.renderer.waitFrames(before + 1)
   let gpu = shown.renderer.gpuTimes()
   shown.sums.prepare = shown.sums.prepare + gpu.prepare
+  shown.sums.prepareMem = memAdd(shown.sums.prepareMem, Mem { alloc: gpu.prepareAlloc, kept: gpu.prepareKept, footprint: gpu.prepareFootprint })
+  shown.sums.encodeMem = memAdd(shown.sums.encodeMem, Mem { alloc: gpu.encodeAlloc, kept: gpu.encodeKept, footprint: gpu.encodeFootprint })
   shown.sums.acquire = shown.sums.acquire + report.acquire
   shown.sums.encode = shown.sums.encode + report.draw
   shown.sums.present = shown.sums.present + report.present + gpu.wait
@@ -607,11 +739,14 @@ effect fn show(shown: &mut Shown, tree: &mut Tree<'_>, keptBefore: u64, scrollsK
   return f64.toU64(gpu.completedAt * 1000000000.0)
 }
 
-effect fn printGpu(sums: &GpuSums, frames: f64) -> () {
+effect fn printGpu(sums: &GpuSums, frames: f64, on: bool) -> () {
   StderrWriter.print("    \"submit_ms\": {},\n", &.(nsToMs(sums.submitNs) / frames))
+  run printMem(on, "submit", sums.submitMem, frames)
   StderrWriter.print("    \"gpu_prepare_ms\": {},\n", &.(sums.prepare / frames))
+  run printMem(on, "gpu_prepare", sums.prepareMem, frames)
   StderrWriter.print("    \"gpu_acquire_ms\": {},\n", &.(sums.acquire / frames))
   StderrWriter.print("    \"gpu_encode_ms\": {},\n", &.(sums.encode / frames))
+  run printMem(on, "gpu_encode", sums.encodeMem, frames)
   if sums.execFrames > 0 {
     StderrWriter.print("    \"gpu_exec_ms\": {},\n", &.(sums.exec / u64.toF64(sums.execFrames)))
   }
@@ -652,6 +787,8 @@ effect fn gpuCache() -> String ! OutOfMemoryError ? &mut Allocator {
 
 effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! TreeError | ProtocolError | WindowError | GpuError | OutOfMemoryError ? &mut Allocator {
   let tStart = run nowNs()
+  let on = memOn()
+  let mStart = memMark()
   let windowed = launched.isSome()
   // Windowed: the GPU device and pipelines start first, on the render thread, as SilkUI apps do.
   let mut early = if windowed {
@@ -662,20 +799,24 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
 
   let corpus = run MessageSlices.parse()
   let tCorpus = run nowNs()
+  let corpusMem = memSince(mStart)
 
   let fonts = FontCollection.make()
   let mut tree = run Tree.make(&fonts)
 
   // Load the 4 bundled TTF fonts
   let tFonts0 = run nowNs()
+  let mFonts = memMark()
   drop run tree.addFont(Source.read("assets/fonts/Inter-Regular.ttf"))
   drop run tree.addFont(Source.read("assets/fonts/Inter-Bold.ttf"))
   drop run tree.addFont(Source.read("assets/fonts/Inter-Italic.ttf"))
   drop run tree.addFont(Source.read("assets/fonts/JetBrainsMono-Regular.ttf"))
   let tFonts1 = run nowNs()
+  let fontsMem = memSince(mFonts)
 
   // Decode the 4 bundled PNG images
   let tImgs0 = run nowNs()
+  let mImgs = memMark()
   let pics: [Resource; 4] = [
     run tree.defineImage(Source.read("assets/images/picture-0.png")),
     run tree.defineImage(Source.read("assets/images/picture-1.png")),
@@ -683,16 +824,21 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
     run tree.defineImage(Source.read("assets/images/picture-3.png")),
   ]
   let tImgs1 = run nowNs()
+  let imgsMem = memSince(mImgs)
 
   // Compile shared CSS stylesheet synchronously
   let tCss0 = run nowNs()
+  let mCss = memMark()
   let compiledSheet = style_runtime.runtime().call(Source.read("data/chat.css"))
   let tCss1 = run nowNs()
+  let cssMem = memSince(mCss)
 
   // Build 1000 messages directly via raw ui-tree
   let mut tok0 = ()
   let ps0 = unsafe Pointer.borrowMut(&mut tok0, profPtr)
   ps0.reset()
+  let procBuild0 = procRead()
+  let mBuild = memMark()
   let tBuild0 = run nowNs()
   let root = run makeBox(&mut tree, "root")
   let scroller = run makeBox(&mut tree, "scroller")
@@ -709,20 +855,26 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
     i = i + 1
   }
   let tBuild1 = run nowNs()
+  let buildMem = memSince(mBuild)
 
   // Windowed: open the window (1040 x 720 points) and give the render thread its surface.
   let mut shown = Option<Shown>.None
   let mut windowOpenNs: u64 = 0
   let mut gpuAttachNs: u64 = 0
+  let mut windowOpenMem = memZero()
+  let mut gpuAttachMem = memZero()
   let mut vp = Viewport { width: WIDTH, height: HEIGHT, scale: SCALE }
   if let Option<Launched>.Some { value: handle } = move launched {
     let w0 = run nowNs()
+    let mw0 = memMark()
     let mut platform = HostPlatform.proxied(move handle)
     let mut options = WindowOptions.make("chat-bench-silk", f32.toF64(WIDTH), f32.toF64(HEIGHT))
     options.resizable = false
     let window = run platform.openWindow(&options)
     platform.focus(window)
     let w1 = run nowNs()
+    windowOpenMem = memSince(mw0)
+    let mw1 = memMark()
     let mut renderer = match move Intrinsic.replace(early, Option<RenderThread>.None) {
       Option<RenderThread>.Some { value } => move value
       Option<RenderThread>.None => {
@@ -731,6 +883,7 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
     }
     run renderer.attach(platform.rawSurface(window), window)
     let w2 = run nowNs()
+    gpuAttachMem = memSince(mw1)
     windowOpenNs = w1 - w0
     gpuAttachNs = w2 - w1
     let size = platform.contentSize(window)
@@ -756,6 +909,7 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
   let mut tok1 = ()
   let ps1 = unsafe Pointer.borrowMut(&mut tok1, profPtr)
   ps1.reset()
+  let procFrame0 = procRead()
   let tFrame0 = run nowNs()
   let kb0 = tree.engine().paintsKept
   let sb0 = tree.engine().scrollsKept
@@ -768,6 +922,8 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
       run nowNs()
     }
   }
+  let initFrameMem = procSince(procFrame0)
+  let procFirst = procRead()
   let mut initGpu = GpuSums.make()
   if let Option<Shown>.Some { value } = &mut shown {
     initGpu = Intrinsic.replace(value.sums, GpuSums.make())
@@ -786,18 +942,28 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
   let initUploadsNs = ps.ns[B_UPLOADS]
   let initPaintTotalNs = ps.ns[B_PAINT]
   let initPaintPrepNs = if initPaintTotalNs > initUploadsNs { initPaintTotalNs - initUploadsNs } else { initPaintRootsNs + initSceneFinishNs }
+  let initStyleMem = ps.mem[B_STYLE]
+  let initShapeMem = memAdd(ps.mem[B_ANALYZE], ps.mem[B_SHAPE])
+  let initLayoutTotalMem = ps.mem[B_LAYOUT]
+  let initLayoutPureMem = memSub(initLayoutTotalMem, initShapeMem)
+  let initUploadsMem = ps.mem[B_UPLOADS]
+  let initPaintPrepMem = if initPaintTotalNs > initUploadsNs { memSub(ps.mem[B_PAINT], initUploadsMem) } else { memAdd(ps.mem[B_PAINT_ROOTS], ps.mem[B_SCENE_FINISH]) }
   let nodeCount = tree.nodeCount()
 
   // Phase 2: 30 Scroll Frames (480px per frame = 14,400px sweep)
   ps.reset()
   let mut scrollMutNs: u64 = 0
   let mut scrollFrameNs: u64 = 0
+  let mut scrollMutMem = memZero()
+  let procScroll0 = procRead()
   let mut sf: usize = 0
   while sf < SCROLL_FRAMES {
     if let Option<Shown>.Some { value } = &mut shown { run awaitFrame(&mut value) }
+    let msm = memMark()
     let sm0 = run nowNs()
     run tree.scrollTo(scroller, 0.0, usize.toF32((sf + 1) * 480))
     let sm1 = run nowNs()
+    scrollMutMem = memAdd(scrollMutMem, memSince(msm))
     let kb = tree.engine().paintsKept
     let sb = tree.engine().scrollsKept
     let f = run tree.frame(vp, usize.toF64(sf + 1) * (1.0 / 60.0))
@@ -820,6 +986,13 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
   let scrollUploadsNs = ps.ns[B_UPLOADS]
   let scrollPaintTotalNs = ps.ns[B_PAINT]
   let scrollPaintPrepNs = if scrollPaintTotalNs > scrollUploadsNs { scrollPaintTotalNs - scrollUploadsNs } else { ps.ns[B_PAINT_ROOTS] + ps.ns[B_SCENE_FINISH] }
+  let scrollFrameMem = procSince(procScroll0)
+  let procScroll = procRead()
+  let scrollStyleMem = ps.mem[B_STYLE]
+  let scrollShapeMem = memAdd(ps.mem[B_ANALYZE], ps.mem[B_SHAPE])
+  let scrollLayoutPureMem = memSub(ps.mem[B_LAYOUT], scrollShapeMem)
+  let scrollUploadsMem = ps.mem[B_UPLOADS]
+  let scrollPaintPrepMem = if scrollPaintTotalNs > scrollUploadsNs { memSub(ps.mem[B_PAINT], scrollUploadsMem) } else { memAdd(ps.mem[B_PAINT_ROOTS], ps.mem[B_SCENE_FINISH]) }
   let mut scrollGpu = GpuSums.make()
   if let Option<Shown>.Some { value } = &mut shown {
     scrollGpu = Intrinsic.replace(value.sums, GpuSums.make())
@@ -854,11 +1027,14 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
   ps.reset()
   let mut streamMutNs: u64 = 0
   let mut streamFrameNs: u64 = 0
+  let mut streamMutMem = memZero()
+  let procStream0 = procRead()
   let mut streamBuf = String.make()
   let mut nextExtra: usize = INITIAL_MESSAGES
   let mut tf: usize = 0
   while tf < STREAM_FRAMES {
     if let Option<Shown>.Some { value } = &mut shown { run awaitFrame(&mut value) }
+    let mtm = memMark()
     let tm0 = run nowNs()
     let mut w: usize = 0
     while w < 6 {
@@ -899,6 +1075,7 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
 
     run tree.scrollTo(scroller, 0.0, 10000000.0)
     let tm1 = run nowNs()
+    streamMutMem = memAdd(streamMutMem, memSince(mtm))
     let kb = tree.engine().paintsKept
     let sb = tree.engine().scrollsKept
     let f = run tree.frame(vp, 2.0 + usize.toF64(tf) * (1.0 / 60.0))
@@ -922,6 +1099,13 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
   let streamUploadsNs = ps.ns[B_UPLOADS]
   let streamPaintTotalNs = ps.ns[B_PAINT]
   let streamPaintPrepNs = if streamPaintTotalNs > streamUploadsNs { streamPaintTotalNs - streamUploadsNs } else { ps.ns[B_PAINT_ROOTS] + ps.ns[B_SCENE_FINISH] }
+  let streamFrameMem = procSince(procStream0)
+  let procStream = procRead()
+  let streamStyleMem = ps.mem[B_STYLE]
+  let streamShapeMem = memAdd(ps.mem[B_ANALYZE], ps.mem[B_SHAPE])
+  let streamLayoutPureMem = memSub(ps.mem[B_LAYOUT], streamShapeMem)
+  let streamUploadsMem = ps.mem[B_UPLOADS]
+  let streamPaintPrepMem = if streamPaintTotalNs > streamUploadsNs { memSub(ps.mem[B_PAINT], streamUploadsMem) } else { memAdd(ps.mem[B_PAINT_ROOTS], ps.mem[B_SCENE_FINISH]) }
   let mut streamGpu = GpuSums.make()
   if let Option<Shown>.Some { value } = &mut shown {
     streamGpu = Intrinsic.replace(value.sums, GpuSums.make())
@@ -940,45 +1124,81 @@ effect fn runBench(profPtr: *mut ProfState, launched: Option<Launched>) -> () ! 
     StderrWriter.print("  \"scale\": {},\n", &.(vp.scale))
     StderrWriter.print("  \"viewport\": [{}, {}],\n", &.(vp.width, vp.height))
   }
+  StderrWriter.print("  \"memory_run\": {},\n", &.(on))
   StderrWriter.print("  \"initial\": {{\n", &())
   StderrWriter.print("    \"corpus_parse_ms\": {},\n", &.(nsToMs(tCorpus - tStart)))
+  run printMem(on, "corpus_parse", corpusMem, 1.0)
   StderrWriter.print("    \"font_load_ms\": {},\n", &.(nsToMs(tFonts1 - tFonts0)))
+  run printMem(on, "font_load", fontsMem, 1.0)
   StderrWriter.print("    \"image_decode_ms\": {},\n", &.(nsToMs(tImgs1 - tImgs0)))
+  run printMem(on, "image_decode", imgsMem, 1.0)
   StderrWriter.print("    \"css_parse_ms\": {},\n", &.(nsToMs(tCss1 - tCss0)))
+  run printMem(on, "css_parse", cssMem, 1.0)
   StderrWriter.print("    \"tree_build_ms\": {},\n", &.(nsToMs(tBuild1 - tBuild0)))
+  run printMem(on, "tree_build", buildMem, 1.0)
   StderrWriter.print("    \"style_ms\": {},\n", &.(nsToMs(initStyleNs)))
+  run printMem(on, "style", initStyleMem, 1.0)
   StderrWriter.print("    \"text_shape_ms\": {},\n", &.(nsToMs(initShapeNs)))
+  run printMem(on, "text_shape", initShapeMem, 1.0)
   StderrWriter.print("    \"text_shape_calls\": {},\n", &.(initShapeCalls))
   StderrWriter.print("    \"layout_total_ms\": {},\n", &.(nsToMs(initLayoutTotalNs)))
+  run printMem(on, "layout_total", initLayoutTotalMem, 1.0)
   StderrWriter.print("    \"layout_pure_ms\": {},\n", &.(nsToMs(initLayoutPureNs)))
+  run printMem(on, "layout_pure", initLayoutPureMem, 1.0)
   StderrWriter.print("    \"paint_prep_ms\": {},\n", &.(nsToMs(initPaintPrepNs)))
+  run printMem(on, "paint_prep", initPaintPrepMem, 1.0)
   StderrWriter.print("    \"glyph_raster_ms\": {},\n", &.(nsToMs(initUploadsNs)))
+  run printMem(on, "glyph_raster", initUploadsMem, 1.0)
   if windowed {
     StderrWriter.print("    \"window_open_ms\": {},\n", &.(nsToMs(windowOpenNs)))
+    run printMem(on, "window_open", windowOpenMem, 1.0)
     StderrWriter.print("    \"gpu_attach_ms\": {},\n", &.(nsToMs(gpuAttachNs)))
-    run printGpu(&initGpu, 1.0)
+    run printMem(on, "gpu_attach", gpuAttachMem, 1.0)
+    run printGpu(&initGpu, 1.0, on)
   }
+  run printMem(on, "frame_total", initFrameMem, 1.0)
+  if on {
+    StderrWriter.print("    \"first_frame_footprint_mb\": {},\n", &.((procFirst.footprint - procBuild0.footprint) / MB))
+    StderrWriter.print("    \"first_frame_heap_kept_mb\": {},\n", &.((procFirst.live - procBuild0.live) / MB))
+  }
+  run printTotals(on, procFirst)
   StderrWriter.print("    \"frame_total_ms\": {},\n", &.(nsToMs(tFrame1 - tFrame0)))
   StderrWriter.print("    \"cold_total_ms\": {}\n", &.(nsToMs(tFrame1 - tStart)))
   StderrWriter.print("  }},\n", &())
   StderrWriter.print("  \"scroll_per_frame\": {{\n", &())
   StderrWriter.print("    \"update_ms\": {},\n", &.(nsToMs(scrollMutNs) / sfN))
+  run printMem(on, "update", scrollMutMem, sfN)
   StderrWriter.print("    \"style_ms\": {},\n", &.(nsToMs(scrollStyleNs) / sfN))
+  run printMem(on, "style", scrollStyleMem, sfN)
   StderrWriter.print("    \"text_shape_ms\": {},\n", &.(nsToMs(scrollShapeNs) / sfN))
+  run printMem(on, "text_shape", scrollShapeMem, sfN)
   StderrWriter.print("    \"layout_pure_ms\": {},\n", &.(nsToMs(scrollLayoutPureNs) / sfN))
+  run printMem(on, "layout_pure", scrollLayoutPureMem, sfN)
   StderrWriter.print("    \"paint_prep_ms\": {},\n", &.(nsToMs(scrollPaintPrepNs) / sfN))
+  run printMem(on, "paint_prep", scrollPaintPrepMem, sfN)
   StderrWriter.print("    \"glyph_raster_ms\": {},\n", &.(nsToMs(scrollUploadsNs) / sfN))
-  if windowed { run printGpu(&scrollGpu, sfN) }
+  run printMem(on, "glyph_raster", scrollUploadsMem, sfN)
+  if windowed { run printGpu(&scrollGpu, sfN, on) }
+  run printMem(on, "frame_total", scrollFrameMem, sfN)
+  run printTotals(on, procScroll)
   StderrWriter.print("    \"frame_total_ms\": {}\n", &.(nsToMs(scrollMutNs + scrollFrameNs) / sfN))
   StderrWriter.print("  }},\n", &())
   StderrWriter.print("  \"stream_per_frame\": {{\n", &())
   StderrWriter.print("    \"update_ms\": {},\n", &.(nsToMs(streamMutNs) / stN))
+  run printMem(on, "update", streamMutMem, stN)
   StderrWriter.print("    \"style_ms\": {},\n", &.(nsToMs(streamStyleNs) / stN))
+  run printMem(on, "style", streamStyleMem, stN)
   StderrWriter.print("    \"text_shape_ms\": {},\n", &.(nsToMs(streamShapeNs) / stN))
+  run printMem(on, "text_shape", streamShapeMem, stN)
   StderrWriter.print("    \"layout_pure_ms\": {},\n", &.(nsToMs(streamLayoutPureNs) / stN))
+  run printMem(on, "layout_pure", streamLayoutPureMem, stN)
   StderrWriter.print("    \"paint_prep_ms\": {},\n", &.(nsToMs(streamPaintPrepNs) / stN))
+  run printMem(on, "paint_prep", streamPaintPrepMem, stN)
   StderrWriter.print("    \"glyph_raster_ms\": {},\n", &.(nsToMs(streamUploadsNs) / stN))
-  if windowed { run printGpu(&streamGpu, stN) }
+  run printMem(on, "glyph_raster", streamUploadsMem, stN)
+  if windowed { run printGpu(&streamGpu, stN, on) }
+  run printMem(on, "frame_total", streamFrameMem, stN)
+  run printTotals(on, procStream)
   StderrWriter.print("    \"frame_total_ms\": {}\n", &.(nsToMs(streamMutNs + streamFrameNs) / stN))
   StderrWriter.print("  }}\n", &())
   StderrWriter.print("}}\n", &())

@@ -21,8 +21,17 @@ if ! grep -q 'ui_tree.text.shape' "$SILKUI_DIR/modules/tree/src/provider.silk"; 
   echo "==> Patching SilkUI provider.silk for text shaping spans..."
   git -C "$SILKUI_DIR" apply "$ROOT/patches/silk-provider-trace.patch"
 fi
-if ! grep -q 'pub timed: bool' "$SILKUI_DIR/modules/tree/window/src/render_thread.silk"; then
-  echo "==> Patching SilkUI render thread for windowed GPU timing..."
+if ! git -C "$SILKUI_DIR" apply --reverse --check "$ROOT/patches/silk-window-timed.patch" 2>/dev/null; then
+  echo "==> Patching SilkUI render thread for windowed GPU timing and memory phases..."
+  if grep -q 'pub timed: bool' "$SILKUI_DIR/modules/tree/window/src/render_thread.silk"; then
+    # Patched by an older revision of the patch: start those files over, only in the vendored checkout.
+    if [[ "$SILKUI_DIR" == "$ROOT/silk/vendor/SilkUI" ]]; then
+      git -C "$SILKUI_DIR" checkout -q -- $(git -C "$SILKUI_DIR" apply --numstat "$ROOT/patches/silk-window-timed.patch" | awk '{print $3}')
+    else
+      echo "SilkUI at $SILKUI_DIR has an older silk-window-timed.patch applied; revert it there first." >&2
+      exit 1
+    fi
+  fi
   git -C "$SILKUI_DIR" apply "$ROOT/patches/silk-window-timed.patch"
 fi
 SILK_VER=$(grep -m1 -oh '"0\.1\.0-dev\.[^"]*"' "$SILKUI_DIR/silk.toml" | tr -d '"')
@@ -44,8 +53,10 @@ if [[ ! -d "$ROOT/rune/vendor/rune/.git" ]]; then
   git -C "$ROOT/rune/vendor/rune" fetch -q --depth 1 origin "$RUNE_REV"
   git -C "$ROOT/rune/vendor/rune" checkout -q FETCH_HEAD
 fi
-if ! grep -q 'Public (hidden) so a compositor' "$ROOT/rune/vendor/rune/crates/rune/src/render/upload.rs"; then
-  echo "==> Patching Rune for the windowed harness..."
+if ! git -C "$ROOT/rune/vendor/rune" apply --reverse --check "$ROOT/patches/rune.patch" 2>/dev/null; then
+  echo "==> Patching Rune for the windowed harness (timed compositor, memory phases)..."
+  # A checkout patched by an older revision of the patch starts over from the pinned sources.
+  git -C "$ROOT/rune/vendor/rune" checkout -q -- crates/rune/src
   git -C "$ROOT/rune/vendor/rune" apply "$ROOT/patches/rune.patch"
 fi
 
@@ -94,6 +105,21 @@ if [[ ! -d "$ROOT/ferroui/vendor/ferroui-base" ]]; then
   mv "$ROOT/ferroui/vendor/ferroui-base-0.5.0" "$ROOT/ferroui/vendor/ferroui-base"
   rm -f /tmp/ferroui-base-0.5.0.crate
   patch -p1 -d "$ROOT/ferroui/vendor/ferroui-base" < "$ROOT/patches/ferroui-base.patch"
+fi
+
+# 5. NSH (longbridge/nsh pinned commit: AppKit + Core Animation + CoreText backend, Rust app)
+NSH_REV="${NSH_REV:-3956890baf53fd880c374350cfa23d3a5d096c01}"
+if [[ ! -d "$ROOT/nsh/vendor/nsh/.git" ]]; then
+  echo "==> Fetching NSH ($NSH_REV)..."
+  mkdir -p "$ROOT/nsh/vendor"
+  git init -q "$ROOT/nsh/vendor/nsh"
+  git -C "$ROOT/nsh/vendor/nsh" remote add origin https://github.com/longbridge/nsh.git
+  git -C "$ROOT/nsh/vendor/nsh" fetch -q --depth 1 origin "$NSH_REV"
+  git -C "$ROOT/nsh/vendor/nsh" checkout -q FETCH_HEAD
+fi
+if [[ ! -f "$ROOT/nsh/vendor/nsh/crates/nsh-core/src/bench_prof.rs" ]]; then
+  echo "==> Patching NSH for per-phase timers..."
+  git -C "$ROOT/nsh/vendor/nsh" apply "$ROOT/patches/nsh.patch"
 fi
 
 echo "==> Setup complete! Run ./build.sh next."

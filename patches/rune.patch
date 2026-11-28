@@ -1,3 +1,149 @@
+diff --git a/crates/rune/src/frame/profile.rs b/crates/rune/src/frame/profile.rs
+index dadaff3..6592073 100644
+--- a/crates/rune/src/frame/profile.rs
++++ b/crates/rune/src/frame/profile.rs
+@@ -26,14 +26,19 @@ mod enabled {
+ 
+     thread_local! {
+         static TIMES: Cell<[f64; 2 * PHASES]> = const { Cell::new([0.0; 2 * PHASES]) };
++        /// Bytes allocated and kept (allocated − freed) on this thread per phase, in memory runs.
++        static MEM: Cell<[(u64, i64); PHASES]> = const { Cell::new([(0, 0); PHASES]) };
+     }
+ 
+-    pub(crate) struct Scope(Phase, Instant, Option<f64>);
++    pub(crate) struct Scope(Phase, Instant, Option<f64>, Option<(u64, u64)>);
+     impl Scope {
+-        pub(crate) fn new(phase: Phase) -> Self { Self(phase, Instant::now(), cpu_ms()) }
++        pub(crate) fn new(phase: Phase) -> Self { Self(phase, Instant::now(), cpu_ms(), super::mem::now()) }
+     }
+     impl Drop for Scope {
+         fn drop(&mut self) {
++            if let Some(start) = self.3 && let Some(d) = super::mem::since(start) {
++                MEM.with(|m| { let mut row = m.get(); row[self.0 as usize].0 += d.0; row[self.0 as usize].1 += d.1; m.set(row); });
++            }
+             if crate::tooling::perf_warn::budget::on() { crate::tooling::perf_warn::budget::add(self.0, self.1.elapsed().as_secs_f64() * 1000.0); }
+             if crate::tooling::interaction::active() { crate::tooling::interaction::add(self.0, self.1.elapsed().as_secs_f64() * 1000.0); }
+             TIMES.with(|times| {
+@@ -45,10 +50,11 @@ mod enabled {
+         }
+     }
+     pub(crate) fn take() -> [f64; 2 * PHASES] { TIMES.replace([0.0; 2 * PHASES]) }
++    pub(crate) fn take_mem() -> [(u64, i64); PHASES] { MEM.replace([(0, 0); PHASES]) }
+ }
+ 
+ #[cfg(feature = "frame-profile")]
+-pub(crate) use enabled::{Scope, take};
++pub(crate) use enabled::{Scope, take, take_mem};
+ 
+ /// One headless frame: phase times (wall then CPU), the update and encode split, and counts.
+ #[cfg(feature = "frame-profile")]
+@@ -139,6 +145,20 @@ impl Log {
+ #[cfg(feature = "frame-profile")]
+ pub fn take_frame_phases() -> [f64; 2 * PHASES] { take() }
+ 
++/// Bytes (allocated, kept) on this thread per phase (view, commit, layout, text, paint, apply),
++/// then for the window frame's update (start to built) and encode (built to submitted), since the
++/// last call. Zeros unless `memprobe`'s libxbmem is loaded (the benchmark's memory runs).
++#[cfg(feature = "frame-profile")]
++pub fn take_frame_memory() -> [(u64, i64); PHASES + 2] {
++    let p = take_mem();
++    let f = mem::take_frame();
++    let mut out = [(0, 0); PHASES + 2];
++    out[..PHASES].copy_from_slice(&p);
++    out[PHASES] = f.0;
++    out[PHASES + 1] = f.1;
++    out
++}
++
+ /// This thread's CPU clock in milliseconds.
+ #[cfg(feature = "frame-profile")]
+ pub fn thread_cpu_ms() -> f64 { cpu_ms().unwrap_or(0.0) }
+@@ -165,3 +185,72 @@ impl Drop for Scope {
+         if crate::tooling::interaction::active() { crate::tooling::interaction::add(phase, ms); }
+     }
+ }
++
++/// Heap counters of the benchmark's memory probe (`libxbmem.dylib`, `xb_mem_thread`), looked up
++/// once; without it every read is `None` and costs one cached check.
++pub(crate) mod mem {
++    use std::cell::Cell;
++    use std::sync::OnceLock;
++
++    type ThreadFn = unsafe extern "C" fn(*mut u64, *mut u64, *mut u64);
++
++    #[cfg(target_os = "macos")]
++    fn probe() -> Option<ThreadFn> {
++        unsafe extern "C" { fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void; }
++        static F: OnceLock<Option<ThreadFn>> = OnceLock::new();
++        *F.get_or_init(|| {
++            // SAFETY: RTLD_DEFAULT (-2) searches every loaded image; the symbol has this signature.
++            let f = unsafe { dlsym(-2isize as *mut std::ffi::c_void, c"xb_mem_thread".as_ptr()) };
++            (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut std::ffi::c_void, ThreadFn>(f) })
++        })
++    }
++    #[cfg(not(target_os = "macos"))]
++    fn probe() -> Option<ThreadFn> { None }
++
++    /// This thread's (allocated, freed) bytes, in memory runs.
++    #[inline]
++    pub(crate) fn now() -> Option<(u64, u64)> {
++        let f = probe()?;
++        let (mut a, mut fr, mut b) = (0, 0, 0);
++        // SAFETY: plain out-pointers.
++        unsafe { f(&mut a, &mut fr, &mut b) };
++        Some((a, fr))
++    }
++
++    /// (allocated, kept) since `start`.
++    #[inline]
++    pub(crate) fn since(start: (u64, u64)) -> Option<(u64, i64)> {
++        let (a, f) = now()?;
++        Some((a - start.0, (a - start.0) as i64 - (f - start.1) as i64))
++    }
++
++    thread_local! {
++        static START: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
++        static BUILT: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
++        static FRAME: Cell<((u64, i64), (u64, i64))> = const { Cell::new(((0, 0), (0, 0))) };
++    }
++
++    /// The window frame starts (where its `update_ms` is timed from).
++    #[inline]
++    pub(crate) fn frame_start() { if probe().is_some() { START.set(now()); } }
++    /// The frame is built (`update_ms` ends, encoding starts).
++    #[inline]
++    pub(crate) fn frame_built() {
++        if probe().is_none() { return; }
++        let n = now();
++        if let (Some(s), Some(n)) = (START.take(), n) {
++            FRAME.with(|f| { let mut v = f.get(); v.0.0 += n.0 - s.0; v.0.1 += (n.0 - s.0) as i64 - (n.1 - s.1) as i64; f.set(v); });
++        }
++        BUILT.set(n);
++    }
++    /// The frame is encoded and submitted (`encode_ms` ends).
++    #[inline]
++    pub(crate) fn frame_encoded() {
++        if probe().is_none() { return; }
++        if let (Some(s), Some(n)) = (BUILT.take(), now()) {
++            FRAME.with(|f| { let mut v = f.get(); v.1.0 += n.0 - s.0; v.1.1 += (n.0 - s.0) as i64 - (n.1 - s.1) as i64; f.set(v); });
++        }
++    }
++    #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
++    pub(crate) fn take_frame() -> ((u64, i64), (u64, i64)) { FRAME.replace(((0, 0), (0, 0))) }
++}
+diff --git a/crates/rune/src/lib.rs b/crates/rune/src/lib.rs
+index c708b46..d85f4b7 100644
+--- a/crates/rune/src/lib.rs
++++ b/crates/rune/src/lib.rs
+@@ -159,6 +159,8 @@ pub use frame::profile::PHASES;
+ #[doc(hidden)]
+ pub use frame::profile::take_frame_phases;
+ #[cfg(feature = "frame-profile")]
++pub use frame::profile::take_frame_memory;
++#[cfg(feature = "frame-profile")]
+ #[doc(hidden)]
+ pub use frame::profile::thread_cpu_ms;
+ pub use frame::surface_stats::Pacing;
 diff --git a/crates/rune/src/render/upload.rs b/crates/rune/src/render/upload.rs
 index 35984fd..41cedd9 100644
 --- a/crates/rune/src/render/upload.rs
@@ -13,3 +159,39 @@ index 35984fd..41cedd9 100644
          instances: &[Instance], viewport: (u32, u32)) {
          let bytes = self.srgb_blend && matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm);
          self.prepare_with_precision(device, queue, atlas, instances, viewport, bytes);
+diff --git a/crates/rune/src/window/draw.rs b/crates/rune/src/window/draw.rs
+index 8d251dc..1fd023b 100644
+--- a/crates/rune/src/window/draw.rs
++++ b/crates/rune/src/window/draw.rs
+@@ -228,6 +228,7 @@ impl<S: 'static> Host<S> {
+         let mut looped: Option<Vec<u32>> = None;
+         let built = if quiet {
+             let now = Instant::now();
++            crate::frame::profile::mem::frame_start();
+             self.rt.window_resting = true;
+             let at = target.unwrap_or(now);
+             let step = if only_loops { loop_step(&mut self.clock, &mut self.rt, at) } else { Err("") };
+@@ -291,6 +292,7 @@ impl<S: 'static> Host<S> {
+         #[cfg(not(target_os = "macos"))]
+         let drawable = None;
+         let now = built.map_or_else(Instant::now, |(_, _, now)| now);
++        if built.is_none() { crate::frame::profile::mem::frame_start(); }
+         if self.trace.is_none() && let Some(path) = &self.args.trace {
+             let hz = l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |hz| hz as f64 / 1000.0);
+             #[cfg(target_os = "macos")]
+@@ -381,6 +383,7 @@ impl<S: 'static> Host<S> {
+         l.backoff_step(BackoffEvent::Presented);
+         if hidden { l.hidden_pace.rendered(now); }
+         let update_ms = now.elapsed().as_secs_f64() * 1000.0;
++        crate::frame::profile::mem::frame_built();
+         #[cfg(feature = "frame-profile")]
+         let fp_built = fp_start.map(|_| crate::frame::live_log::Stamp::now());
+         sync_platform(l, rt, &mut self.secure_input, &mut self.ime_allowed, &self.clipboard);
+@@ -484,6 +487,7 @@ impl<S: 'static> Host<S> {
+         let fp_submitted = fp_start.map(|_| crate::frame::live_log::Stamp::now());
+         crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
+         let encoded = self.frame_reports.stamp();
++        crate::frame::profile::mem::frame_encoded();
+         l.window.pre_present_notify();
+         #[cfg(target_os = "macos")]
+         l.native.materials.present(&rt.materials, rt.env.scale, || gpu.queue.present(frame));

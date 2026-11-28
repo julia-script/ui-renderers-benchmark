@@ -221,3 +221,147 @@ pub fn apply_stream_step(
         messages.push(make_stream_message(*stream_id_counter));
     }
 }
+
+/// Memory runs (`run_all.py --windowed --memory`): heap counters from `memprobe/libxbmem.dylib`
+/// (loaded with DYLD_INSERT_LIBRARIES; absent in timing runs, where every read is `None`) and the
+/// process' physical footprint.
+///
+/// Phase convention (every engine, every section of the JSON): next to each `<phase>_ms`,
+/// `<phase>_alloc_kb` is what that phase allocated on the thread that ran it (churn) and
+/// `<phase>_kept_kb` what it still held when it ended (allocated − freed by that thread during
+/// the phase). Derived phases (`layout_pure = layout_total − text_in_layout − …`) are derived the
+/// same way from the memory counters as from the timers.
+pub mod mem {
+    use std::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy, Debug)]
+    pub struct Sample {
+        pub live: i64,
+        pub peak: i64,
+        pub allocated: u64,
+        pub blocks: u64,
+        pub footprint: u64,
+        pub footprint_peak: u64,
+        pub t_allocated: u64,
+        pub t_freed: u64,
+        pub t_blocks: u64,
+    }
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+
+    struct Fns {
+        read: unsafe extern "C" fn(*mut Sample),
+        thread: unsafe extern "C" fn(*mut u64, *mut u64, *mut u64),
+        reset_peak: unsafe extern "C" fn(),
+    }
+
+    fn fns() -> Option<&'static Fns> {
+        static F: OnceLock<Option<Fns>> = OnceLock::new();
+        F.get_or_init(|| unsafe {
+            let r = dlsym(RTLD_DEFAULT, c"xb_mem_read".as_ptr());
+            let t = dlsym(RTLD_DEFAULT, c"xb_mem_thread".as_ptr());
+            let p = dlsym(RTLD_DEFAULT, c"xb_mem_reset_peak".as_ptr());
+            if r.is_null() || t.is_null() || p.is_null() {
+                return None;
+            }
+            Some(Fns {
+                read: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Sample)>(r),
+                thread: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u64, *mut u64, *mut u64)>(t),
+                reset_peak: std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(p),
+            })
+        })
+        .as_ref()
+    }
+
+    /// Whether this is a memory run (the probe is loaded).
+    pub fn enabled() -> bool {
+        fns().is_some()
+    }
+
+    /// Process counters, footprint and this thread's counters.
+    pub fn read() -> Option<Sample> {
+        let f = fns()?;
+        let mut s = Sample::default();
+        unsafe { (f.read)(&mut s) };
+        Some(s)
+    }
+
+    pub fn reset_peak() {
+        if let Some(f) = fns() {
+            unsafe { (f.reset_peak)() }
+        }
+    }
+
+    /// This thread's (allocated, freed, blocks) bytes since it started; zeros outside memory runs.
+    #[inline]
+    pub fn thread() -> (u64, u64, u64) {
+        match fns() {
+            Some(f) => {
+                let (mut a, mut fr, mut b) = (0, 0, 0);
+                unsafe { (f.thread)(&mut a, &mut fr, &mut b) };
+                (a, fr, b)
+            }
+            None => (0, 0, 0),
+        }
+    }
+
+    /// Memory charged to a phase: bytes allocated, bytes kept (allocated − freed), blocks.
+    #[derive(Default, Clone, Copy, Debug)]
+    pub struct Acc {
+        pub alloc: u64,
+        pub kept: i64,
+        pub blocks: u64,
+    }
+
+    impl Acc {
+        pub fn add(&mut self, o: Acc) {
+            self.alloc += o.alloc;
+            self.kept += o.kept;
+            self.blocks += o.blocks;
+        }
+        pub fn sub(self, o: Acc) -> Acc {
+            Acc { alloc: self.alloc.saturating_sub(o.alloc), kept: self.kept - o.kept, blocks: self.blocks.saturating_sub(o.blocks) }
+        }
+        pub fn alloc_kb(&self) -> f64 {
+            self.alloc as f64 / 1024.0
+        }
+        pub fn kept_kb(&self) -> f64 {
+            self.kept as f64 / 1024.0
+        }
+    }
+
+    /// A point on this thread to measure a phase from: `let m = Mark::now(); …; acc.add(m.since())`.
+    #[derive(Clone, Copy)]
+    pub struct Mark(u64, u64, u64);
+
+    impl Mark {
+        #[inline]
+        pub fn now() -> Mark {
+            let (a, f, b) = thread();
+            Mark(a, f, b)
+        }
+        #[inline]
+        pub fn since(self) -> Acc {
+            let (a, f, b) = thread();
+            Acc { alloc: a - self.0, kept: (a - self.0) as i64 - (f - self.1) as i64, blocks: b - self.2 }
+        }
+    }
+
+    /// Section-level readings for the JSON: heap live/peak and footprint now/peak, in MB.
+    pub fn totals_json() -> Option<String> {
+        let s = read()?;
+        let mb = |b: f64| b / 1048576.0;
+        Some(format!(
+            "\"heap_live_mb\": {:.3}, \"heap_peak_mb\": {:.3}, \"footprint_mb\": {:.3}, \"footprint_peak_mb\": {:.3}",
+            mb(s.live as f64),
+            mb(s.peak as f64),
+            mb(s.footprint as f64),
+            mb(s.footprint_peak as f64)
+        ))
+    }
+}

@@ -281,6 +281,22 @@ struct PhaseAccum {
     prepaint_ms: f64,
     paint_ms: f64,
     total_ms: f64,
+    /// Memory runs: (bytes allocated, bytes kept) per phase, derived as the timings are.
+    mem: PhaseMem,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PhaseMem {
+    view_req: (f64, f64),
+    text_shape: (f64, f64),
+    layout_pure: (f64, f64),
+    prepaint: (f64, f64),
+    paint: (f64, f64),
+}
+
+fn mem_add(acc: &mut (f64, f64), m: bench_prof::Mem) {
+    acc.0 += m.alloc as f64;
+    acc.1 += m.kept as f64;
 }
 
 impl PhaseAccum {
@@ -296,6 +312,13 @@ impl PhaseAccum {
         self.prepaint_ms += ns_to_ms(prepaint_pure);
         self.paint_ms += ns_to_ms(s.paint_ns + s.scene_finish_ns);
         self.total_ms += wall_ms;
+        let m = s.mem;
+        let text_outside_m = m.text_shape.sub(m.text_shape_in_taffy.add(m.text_shape_in_req));
+        mem_add(&mut self.mem.view_req, m.request_layout.sub(m.text_shape_in_req));
+        mem_add(&mut self.mem.text_shape, m.text_shape);
+        mem_add(&mut self.mem.layout_pure, m.taffy_layout.sub(m.text_shape_in_taffy));
+        mem_add(&mut self.mem.prepaint, m.prepaint.sub(m.taffy_layout).sub(text_outside_m));
+        mem_add(&mut self.mem.paint, m.paint.add(m.scene_finish));
     }
 }
 
@@ -483,6 +506,12 @@ mod windowed {
         cpu_frame_ms: f64,
         first_frame_ms: f64,
         snap: bench_prof::Snapshot,
+        /// Memory runs: (allocated, kept) by MetalRenderer::draw, and on the main thread from the
+        /// frame's mutation until it settled (the `cpu_frame` span), summed over frames.
+        gpu_encode_mem: (f64, f64),
+        cpu_frame_mem: (f64, f64),
+        /// Process reading after the section's last frame settled.
+        end: Option<chat_common::mem::Sample>,
     }
 
     #[derive(Clone, Copy)]
@@ -499,6 +528,8 @@ mod windowed {
         dropped0: u64,
         last_committed: u64,
         ticks: u32,
+        /// Main-thread heap counters at the frame's start (memory runs).
+        mark: chat_common::mem::Mark,
     }
 
     struct Driver {
@@ -513,6 +544,14 @@ mod windowed {
         setup_ms: f64,
         font_load_ms: f64,
         image_decode_ms: f64,
+        /// Memory runs: (allocated, kept) of the launch steps; process readings at `App::run`'s
+        /// start, in its callback, and before the first frame.
+        corpus_parse_mem: chat_common::mem::Acc,
+        font_load_mem: chat_common::mem::Acc,
+        image_decode_mem: chat_common::mem::Acc,
+        at_setup: Option<chat_common::mem::Sample>,
+        after_setup: Option<chat_common::mem::Sample>,
+        before_first: Option<chat_common::mem::Sample>,
         init: GpuAccum,
         scroll: GpuAccum,
         stream: GpuAccum,
@@ -524,7 +563,14 @@ mod windowed {
             bench_prof::reset();
             let s = bench_prof::snapshot();
             let c = s.frames_committed;
-            Self { host_t0, committed0: c, dropped0: s.frames_dropped, last_committed: c, ticks: 0 }
+            Self {
+                host_t0,
+                committed0: c,
+                dropped0: s.frames_dropped,
+                last_committed: c,
+                ticks: 0,
+                mark: chat_common::mem::Mark::now(),
+            }
         }
 
         /// True once at least one frame was committed since `start`, every committed command
@@ -565,6 +611,11 @@ mod windowed {
                 self.present_n += 1;
             }
             self.snap = s;
+            mem_add(&mut self.gpu_encode_mem, s.mem.gpu_encode);
+            let c = p.mark.since();
+            self.cpu_frame_mem.0 += c.alloc as f64;
+            self.cpu_frame_mem.1 += c.kept as f64;
+            self.end = chat_common::mem::read();
         }
 
         fn mean(&self, v: f64) -> f64 {
@@ -682,16 +733,21 @@ mod windowed {
         }
         let host_start = bench_prof::host_time_s();
         let t_start = Instant::now();
+        let m_parse = chat_common::mem::Mark::now();
         let all = parse_corpus();
         let initial_msgs = all[..INITIAL_MESSAGES].to_vec();
         let extra_msgs = all[INITIAL_MESSAGES..].to_vec();
         let corpus_parse_ms = ms(t_start.elapsed());
+        let corpus_parse_mem = m_parse.since();
 
+        let at_setup = chat_common::mem::read();
         let t_setup = Instant::now();
         let application = gpui_platform::application();
         application.run(move |cx: &mut App| {
             let setup_ms = ms(t_setup.elapsed());
+            let after_setup = chat_common::mem::read();
 
+            let m_fonts = chat_common::mem::Mark::now();
             let t_fonts = Instant::now();
             cx.text_system()
                 .add_fonts(vec![
@@ -702,13 +758,16 @@ mod windowed {
                 ])
                 .expect("fonts");
             let font_load_ms = ms(t_fonts.elapsed());
+            let font_load_mem = m_fonts.since();
 
+            let m_imgs = chat_common::mem::Mark::now();
             let t_imgs = Instant::now();
             let pictures: Vec<Arc<Image>> = PICTURES
                 .iter()
                 .map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b.to_vec())))
                 .collect();
             let image_decode_ms = ms(t_imgs.elapsed());
+            let image_decode_mem = m_imgs.since();
 
             cx.activate(true);
             let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
@@ -725,6 +784,7 @@ mod windowed {
             // Initial frame: open_window (first synchronous draw) through GPU completion and
             // presentation of the last frame drawn before the window goes idle.
             let host_t0 = bench_prof::host_time_s();
+            let before_first = chat_common::mem::read();
             let pending = Pending::start(host_t0);
             let mut entity = None;
             let handle = cx
@@ -750,6 +810,12 @@ mod windowed {
                 setup_ms,
                 font_load_ms,
                 image_decode_ms,
+                corpus_parse_mem,
+                font_load_mem,
+                image_decode_mem,
+                at_setup,
+                after_setup,
+                before_first,
                 init: GpuAccum::default(),
                 scroll: GpuAccum::default(),
                 stream: GpuAccum::default(),
@@ -763,6 +829,17 @@ mod windowed {
                 })
                 .expect("window update");
         });
+    }
+
+    /// Heap live/peak and footprint/peak (MB) as read after a section's last frame.
+    fn totals(line: &mut impl FnMut(String), m: Option<chat_common::mem::Sample>) {
+        if let Some(m) = m {
+            let mb = |b: f64| b / 1048576.0;
+            line(format!("    \"heap_live_mb\": {:.3},", mb(m.live as f64)));
+            line(format!("    \"heap_peak_mb\": {:.3},", mb(m.peak as f64)));
+            line(format!("    \"footprint_mb\": {:.3},", mb(m.footprint as f64)));
+            line(format!("    \"footprint_peak_mb\": {:.3},", mb(m.footprint_peak as f64)));
+        }
     }
 
     fn print_results(d: &Driver, scale: f32, viewport: gpui::Size<gpui::Pixels>) {
@@ -787,6 +864,42 @@ mod windowed {
             f32::from(viewport.height)
         ));
         line("  \"initial\": {".into());
+        if chat_common::mem::enabled() {
+            let kb = |v: (f64, f64)| (v.0 / 1024.0, v.1 / 1024.0);
+            let acc = |a: chat_common::mem::Acc| (a.alloc as f64 / 1024.0, a.kept as f64 / 1024.0);
+            let p = &i.phases.mem;
+            let paint_prep = (p.prepaint.0 + p.paint.0, p.prepaint.1 + p.paint.1);
+            let mut keys: Vec<(&str, (f64, f64))> = vec![
+                ("corpus_parse", acc(d.corpus_parse_mem)),
+                ("font_load", acc(d.font_load_mem)),
+                ("image_decode", acc(d.image_decode_mem)),
+            ];
+            if let (Some(a), Some(b)) = (d.at_setup, d.after_setup) {
+                // Process-wide: the platform, Metal device and text system start several threads.
+                keys.push(("runtime_setup", ((b.allocated - a.allocated) as f64 / 1024.0, (b.live - a.live) as f64 / 1024.0)));
+            }
+            keys.extend([
+                ("tree_build", kb(p.view_req)),
+                ("text_shape", kb(p.text_shape)),
+                ("layout_pure", kb(p.layout_pure)),
+                ("prepaint", kb(p.prepaint)),
+                ("paint_prep", kb(paint_prep)),
+                ("paint_only", kb(p.paint)),
+                ("gpu_encode", kb(i.gpu_encode_mem)),
+                ("cpu_frame", kb(i.cpu_frame_mem)),
+            ]);
+            for (k, (a, kept)) in keys {
+                line(format!("    \"{k}_alloc_kb\": {a:.2},"));
+                line(format!("    \"{k}_kept_kb\": {kept:.2},"));
+            }
+            let mb = |b: f64| b / 1048576.0;
+            if let (Some(b), Some(c)) = (d.before_first, i.end) {
+                line(format!("    \"first_frame_footprint_mb\": {:.3},", mb(c.footprint as f64 - b.footprint as f64)));
+                line(format!("    \"first_frame_heap_kept_mb\": {:.3},", mb((c.live - b.live) as f64)));
+                line(format!("    \"setup_footprint_mb\": {:.3},", mb(b.footprint as f64)));
+            }
+            totals(&mut line, i.end);
+        }
         line(format!("    \"corpus_parse_ms\": {:.4},", d.corpus_parse_ms));
         line(format!("    \"runtime_setup_ms\": {:.4},", d.setup_ms));
         line(format!("    \"font_load_ms\": {:.4},", d.font_load_ms));
@@ -815,6 +928,23 @@ mod windowed {
         for (name, a, last) in [("scroll_per_frame", sf, false), ("stream_per_frame", st, true)] {
             let p = &a.phases;
             line(format!("  \"{}\": {{", name));
+            if chat_common::mem::enabled() {
+                let m = &p.mem;
+                let n = a.frames.max(1) as f64 * 1024.0;
+                let paint_prep = (m.prepaint.0 + m.paint.0, m.prepaint.1 + m.paint.1);
+                for (k, v) in [
+                    ("update", m.view_req),
+                    ("text_shape", m.text_shape),
+                    ("layout_pure", m.layout_pure),
+                    ("paint_prep", paint_prep),
+                    ("gpu_encode", a.gpu_encode_mem),
+                    ("cpu_frame", a.cpu_frame_mem),
+                ] {
+                    line(format!("    \"{k}_alloc_kb\": {:.2},", v.0 / n));
+                    line(format!("    \"{k}_kept_kb\": {:.2},", v.1 / n));
+                }
+                totals(&mut line, a.end);
+            }
             line(format!("    \"update_ms\": {:.4},", a.mean(p.view_req_ms)));
             line("    \"style_ms\": 0.0,".into());
             line(format!("    \"text_shape_ms\": {:.4},", a.mean(p.text_shape_ms)));

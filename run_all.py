@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Run all 5 simulated chat benchmarks (SilkUI raw ui-tree, Rune, GPUI, FerroUI, Chromium),
+"""Run all 6 simulated chat benchmarks (SilkUI raw ui-tree, Rune, GPUI, FerroUI, NSH, Chromium),
 compute multi-run medians, save JSON to results/, and print a side-by-side phase table.
 
 Usage:
   python3 run_all.py                     # run all 5 frameworks (3 runs each, 1 for Chromium)
   python3 run_all.py --runs 5 silk rune  # run subset with 5 runs each
   python3 run_all.py --gpu chromium      # run Chromium with hardware GPU enabled
+  python3 run_all.py --windowed --runs 5  # real windows + GPU (the numbers report.py uses)
+  python3 run_all.py --windowed --memory --runs 3  # memory runs: results/*-windowed-mem.json
 """
 import argparse
 import glob
@@ -40,11 +42,15 @@ def find_silk_bin():
     return hits[0] if hits else None
 
 
-def run_native(name, cmd, runs, use_stderr=False):
+MEMPROBE = os.path.join(ROOT, "memprobe", "build", "libxbmem.dylib")
+PIDMEM = os.path.join(ROOT, "memprobe", "build", "pidmem")
+
+
+def run_native(name, cmd, runs, use_stderr=False, env=None):
     samples = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env=env)
         wall = (time.perf_counter() - t0) * 1000.0
         if p.returncode != 0:
             print(f"[{name}] FAILED (code {p.returncode}):\n{p.stderr[-1000:]}", file=sys.stderr)
@@ -77,36 +83,120 @@ def run_native(name, cmd, runs, use_stderr=False):
     return merged
 
 
+ENGINES = ("silk", "rune", "gpui", "ferroui", "nsh", "chromium")
+
+# Renderer allocators (memory-infra effective sizes) shown in the Chromium breakdown.
+CHROME_ALLOCATORS = ("blink_gc", "v8", "partition_alloc", "malloc", "cc", "skia", "discardable", "font_caches",
+                     "gpu", "shared_memory", "web_cache")
+
+
+def chromium_memory_summary(run):
+    """Per-stage numbers from one `run_chromium.mjs --windowed --memory` run, in MB.
+
+    Stages: blank (page loaded, nothing built) → dom (the tree built detached: DOM + JS) → layout
+    (attached, hidden, style + layout + shaping forced) → first_frame (shown: paint, raster, GPU)
+    → scroll → stream. The page's renderer is the one holding the most Blink heap; footprints are
+    phys_footprint per process; the tracing service (memory runs only) is left out of totals.
+    """
+    mb = lambda b: round(b / 1048576.0, 3)
+    stages = run["stages"]
+    last = next((s for s in reversed(stages) if s.get("dumps")), stages[-1])
+    page = max((p for p, v in last["processes"].items() if (v["type"] or "").startswith("renderer")),
+               key=lambda p: last["dumps"].get(p, {}).get("allocators", {}).get("blink_gc", {}).get("effective", 0))
+    gpu = next((p for p, v in last["processes"].items() if v["type"] == "gpu-process"), None)
+    out = {}
+    for st in stages:
+        procs = st["processes"]
+        row = {
+            "renderer_mb": mb(procs.get(page, {}).get("footprint", 0)),
+            "gpu_process_mb": mb(procs.get(gpu, {}).get("footprint", 0)) if gpu else 0.0,
+            "browser_mb": mb(sum(v["footprint"] for v in procs.values() if v["type"] == "browser")),
+            "other_processes_mb": mb(sum(v["footprint"] for p, v in procs.items()
+                                         if p not in (page, gpu) and v["type"] != "browser"
+                                         and "Tracing" not in (v["type"] or ""))),
+            "renderer_peak_mb": mb(procs.get(page, {}).get("peak", 0)),
+            "gpu_process_peak_mb": mb(procs.get(gpu, {}).get("peak", 0)) if gpu else 0.0,
+        }
+        row["total_mb"] = round(row["renderer_mb"] + row["gpu_process_mb"] + row["browser_mb"] + row["other_processes_mb"], 3)
+        al = st.get("dumps", {}).get(page, {}).get("allocators", {})
+        for a in CHROME_ALLOCATORS:
+            row[f"r_{a}_mb"] = mb(al.get(a, {}).get("effective", 0))
+        # Object bytes rather than heap pages: Blink's Oilpan objects (DOM, ComputedStyle,
+        # LayoutObjects, fragments), V8's heap, compositor tiles.
+        for key, path in (("blink_objects", "blink_gc/main/allocated_objects"), ("v8_heap", "v8/main/heap"),
+                          ("tiles", "cc/tile_memory"), ("glyph_cache", "skia/sk_glyph_cache")):
+            row[f"r_{key}_mb"] = mb(al.get(path, {}).get("size", 0))
+        gal = st.get("dumps", {}).get(gpu, {}).get("allocators", {}) if gpu else {}
+        for a in ("gpu", "iosurface", "ioaccelerator", "malloc"):
+            row[f"g_{a}_mb"] = mb(gal.get(a, {}).get("effective", 0))
+        row["dump_ok"] = 1 if st.get("ok") else 0
+        out[st["stage"]] = row
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=3, help="Runs per native framework (default: 3)")
     ap.add_argument("--gpu", action="store_true", help="Enable hardware GPU in Chromium")
     ap.add_argument("--windowed", action="store_true",
                     help="Real on-screen windows + GPU rendering + presentation for every engine (takes over the screen)")
-    ap.add_argument("targets", nargs="*", help="Subset: silk rune gpui ferroui chromium")
+    ap.add_argument("--memory", action="store_true",
+                    help="With --windowed: memory runs (heap probe + footprints) -> results/*-windowed-mem.json")
+    ap.add_argument("targets", nargs="*", help="Subset: silk rune gpui ferroui nsh chromium")
     args = ap.parse_args()
+    if args.memory and not args.windowed:
+        ap.error("--memory needs --windowed")
 
-    only = set(args.targets) if args.targets else {"silk", "rune", "gpui", "ferroui", "chromium"}
+    only = set(args.targets) if args.targets else set(ENGINES)
     wflag = ["--windowed"] if args.windowed else []
+    env = None
+    if args.memory:
+        for f in (MEMPROBE, PIDMEM):
+            if not os.path.exists(f):
+                sys.exit(f"{f} missing; run ./build.sh memprobe")
+        env = dict(os.environ, DYLD_INSERT_LIBRARIES=MEMPROBE, XB_MEM="1")
 
     def sfx(name):
-        return f"{name}-windowed" if args.windowed else name
+        return (f"{name}-windowed-mem" if args.memory else f"{name}-windowed") if args.windowed else name
     results = {}
 
     if "silk" in only:
         b = find_silk_bin()
         if b:
-            results["silk"] = run_native(sfx("silk"), [b] + wflag, args.runs, use_stderr=True)
+            results["silk"] = run_native(sfx("silk"), [b] + wflag, args.runs, use_stderr=True, env=env)
         else:
             print("[silk] binary not built; run ./build.sh silk", file=sys.stderr)
 
-    for name, bin_name in [("rune", "chat-bench-rune"), ("gpui", "chat-bench-gpui"), ("ferroui", "chat-bench-ferroui")]:
+    for name, bin_name in [("rune", "chat-bench-rune"), ("gpui", "chat-bench-gpui"), ("ferroui", "chat-bench-ferroui"),
+                           ("nsh", "chat-bench-nsh")]:
         if name in only:
             b = os.path.join(ROOT, name, "target", "release", bin_name)
             if os.path.exists(b):
-                results[name] = run_native(sfx(name), [b] + wflag, args.runs)
+                results[name] = run_native(sfx(name), [b] + wflag, args.runs, env=env)
             else:
                 print(f"[{name}] binary not built; run ./build.sh {name}", file=sys.stderr)
+
+    if "chromium" in only and args.memory:
+        runs = []
+        for _ in range(args.runs):
+            p = subprocess.run(["node", os.path.join(ROOT, "chromium", "run_chromium.mjs"), "--windowed", "--memory"],
+                               cwd=ROOT, capture_output=True, text=True)
+            if p.returncode != 0:
+                print(f"[chromium] memory run FAILED:\n{p.stderr[-2000:]}", file=sys.stderr)
+                break
+            runs.append(chromium_memory_summary(json.loads(p.stdout[p.stdout.find("{"):])))
+        if runs:
+            merged = {"framework": "Chromium", "windowed": True, "memory": True, "runs": len(runs)}
+            for sec in runs[0]:
+                if isinstance(runs[0][sec], dict):
+                    merged[sec] = med_dict([r[sec] for r in runs])
+            with open(os.path.join(RESULTS, "chromium-windowed-mem.json"), "w") as f:
+                json.dump(merged, f, indent=2)
+            print(f"[chromium] {len(runs)}-run memory median saved -> chromium-windowed-mem.json")
+        return
+
+    if args.memory:
+        return
 
     if "chromium" in only:
         cmd = ["node", os.path.join(ROOT, "chromium", "run_chromium.mjs")]
@@ -138,7 +228,7 @@ def main():
                     json.dump(merged, f, indent=2)
             print(f"[chromium] {len(samples)}-run median saved -> {mode}")
 
-    for k in ("silk", "rune", "gpui", "ferroui", "chromium"):
+    for k in ENGINES:
         if k not in results:
             fp = os.path.join(RESULTS, f"{k}-windowed.json" if args.windowed else f"{k}.json")
             if os.path.exists(fp):
@@ -149,7 +239,7 @@ def main():
     print("INITIAL LOAD (1000 rich chat messages -> first complete frame, ms)")
     print("=" * 102)
     print(f"{'Framework':<24} {'Pre-Lay':>9} {'Style':>8} {'Shape':>8} {'Layout':>8} {'PaintPrp':>9} {'Raster':>8} {'ColdTot':>9}")
-    for k in ("silk", "rune", "gpui", "ferroui", "chromium"):
+    for k in ENGINES:
         if k not in results or not results[k]:
             continue
         r = results[k]["initial"]
@@ -166,7 +256,7 @@ def main():
         print(title)
         print("=" * 102)
         print(f"{'Framework':<24} {'Update':>9} {'Style':>8} {'Shape':>8} {'Layout':>8} {'PaintPrp':>9} {'Raster':>8} {'Total':>9}")
-        for k in ("silk", "rune", "gpui", "ferroui", "chromium"):
+        for k in ENGINES:
             if k not in results or not results[k]:
                 continue
             r = results[k][phase]

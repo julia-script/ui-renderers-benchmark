@@ -1,0 +1,25 @@
+[package]
+name = "chat-bench-nsh"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Rust app only: no QuickJS, none of nsh-base's large parts (the app uses NSH's primitives).
+nsh-core = { path = "vendor/nsh/crates/nsh-core" }
+nsh-platform-macos = { path = "vendor/nsh/crates/nsh-platform-macos", default-features = false }
+chat-common = { path = "../rust-common" }
+
+# The same release settings as the other harnesses (NSH's own release profile uses fat LTO and
+# one codegen unit; not used here so the engines compare under one build setting).
+[profile.release]
+opt-level = 3
+codegen-units = 16
+lto = false
+debug = false
+incremental = false
+debug-assertions = false
+overflow-checks = false
+
+[workspace]
+exclude = ["vendor"]

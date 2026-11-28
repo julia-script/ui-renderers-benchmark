@@ -1,0 +1,3 @@
+[toolchain]
+# NSH 0.7.2 needs rustc 1.97+.
+channel = "1.99.1"

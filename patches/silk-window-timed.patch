@@ -21,7 +21,7 @@ index 235227d..53b15c5 100644
  }
  
 diff --git a/modules/tree/window/src/render_thread.silk b/modules/tree/window/src/render_thread.silk
-index 8bfdf56..fd7a862 100644
+index 8bfdf56..a14aa8d 100644
 --- a/modules/tree/window/src/render_thread.silk
 +++ b/modules/tree/window/src/render_thread.silk
 @@ -54,9 +54,26 @@ import silk.mem.pointer { Pointer }
@@ -71,7 +71,7 @@ index 8bfdf56..fd7a862 100644
  }
  
  impl Copy for RenderSettings {}
-@@ -138,6 +160,105 @@ impl RenderReport {
+@@ -138,6 +160,147 @@ impl RenderReport {
    }
  }
  
@@ -91,13 +91,35 @@ index 8bfdf56..fd7a862 100644
 +  pub prepare: f64,
 +  /// When the GPU finished the frame, in seconds of the monotonic clock (`clock.Clock`).
 +  pub completedAt: f64,
++  /// Memory runs of the benchmark (memprobe loaded, else zeros): bytes this thread allocated
++  /// over `prepare`, and what it still held at its end (allocated − freed).
++  pub prepareAlloc: f64,
++  pub prepareKept: f64,
++  /// The growth of the process' physical footprint over `prepare`, in bytes.
++  pub prepareFootprint: f64,
++  /// The same three over the frame's encoding and submission (`RenderReport.draw`).
++  pub encodeAlloc: f64,
++  pub encodeKept: f64,
++  pub encodeFootprint: f64,
 +}
 +
 +impl Copy for GpuTimes {}
 +
 +impl GpuTimes {
 +  fn none() -> GpuTimes {
-+    return GpuTimes { wait: 0.0, exec: -1.0, readback: 0.0, prepare: 0.0, completedAt: 0.0 }
++    return GpuTimes {
++      wait: 0.0,
++      exec: -1.0,
++      readback: 0.0,
++      prepare: 0.0,
++      completedAt: 0.0,
++      prepareAlloc: 0.0,
++      prepareKept: 0.0,
++      prepareFootprint: 0.0,
++      encodeAlloc: 0.0,
++      encodeKept: 0.0,
++      encodeFootprint: 0.0,
++    }
 +  }
 +}
 +
@@ -168,6 +190,26 @@ index 8bfdf56..fd7a862 100644
 +  return value
 +}
 +
++// The benchmark's memory shim (chat-bench-silk native/xbmem_shim.c): bytes this thread allocated
++// and freed since it started, zeros outside memory runs.
++unsafe extern "C" fn xb_shim_thread(allocated: *mut u64, freed: *mut u64) -> ()
++unsafe extern "C" fn xb_shim_footprint() -> f64
++
++struct ThreadMem {
++  allocated: u64,
++  freed: u64,
++  footprint: f64,
++}
++
++impl Copy for ThreadMem {}
++
++fn threadMem() -> ThreadMem {
++  let mut allocated: u64 = 0
++  let mut freed: u64 = 0
++  unsafe xb_shim_thread(Pointer.fromMutRef(&mut allocated), Pointer.fromMutRef(&mut freed))
++  return ThreadMem { allocated: allocated, freed: freed, footprint: unsafe xb_shim_footprint() }
++}
++
 +fn recordGpu(shared: &Arc<Mutex<State>>, times: GpuTimes) -> () {
 +  let mut guard = shared.get().lock()
 +  let values = guard.getMut()
@@ -177,7 +219,7 @@ index 8bfdf56..fd7a862 100644
  /// The window's native surface, sent once to the render thread. The pointers it holds belong to
  /// the window, which outlives the render thread: [`RenderThread.stop`] joins it before the
  /// window closes.
-@@ -294,6 +415,8 @@ struct State {
+@@ -294,6 +457,8 @@ struct State {
    framing: bool,
    /// GPU canvases may show in layers of their own ([`RenderThread.allowCanvasLayers`]).
    layersAllowed: bool,
@@ -186,7 +228,7 @@ index 8bfdf56..fd7a862 100644
  }
  
  impl Transferable for State {}
-@@ -559,6 +682,11 @@ impl RenderThread {
+@@ -559,6 +724,11 @@ impl RenderThread {
      return self.shared.get().lock().get().report
    }
  
@@ -198,7 +240,7 @@ index 8bfdf56..fd7a862 100644
    /// Shows or hides the Metal Performance HUD over the window's frames (macOS 13 and later;
    /// elsewhere nothing happens). It measures what the window's layer presents.
    pub fn setMetalHud(self: &mut Self, on: bool) -> () {
-@@ -975,6 +1103,7 @@ effect fn makeShared() -> Arc<Mutex<State>>
+@@ -975,6 +1145,7 @@ effect fn makeShared() -> Arc<Mutex<State>>
      grabbed: Option<Grab>.None,
      framing: false,
      layersAllowed: false,
@@ -206,7 +248,7 @@ index 8bfdf56..fd7a862 100644
    }
    return run Arc<Mutex<State>>.make(run Mutex<State>.make(move state))
  }
-@@ -2020,7 +2149,16 @@ effect fn renderLoop(
+@@ -2020,7 +2191,16 @@ effect fn renderLoop(
    let mut adapter = run instance.requestAdapter(&RequestAdapterOptions.default())
    // With the features that share GPU canvas images with the apps' devices, when the adapter
    // has them (gpu_canvas.silk): the canvases then reach this device without a copy.
@@ -224,7 +266,7 @@ index 8bfdf56..fd7a862 100644
    let mut device = run adapter.requestDevice(&deviceOptions)
    canvases.setSharing(SharedImage.supported(&device))
    let mut queue = run getQueue(&device)
-@@ -2069,6 +2207,11 @@ effect fn renderLoop(
+@@ -2069,6 +2249,11 @@ effect fn renderLoop(
      renderer = run UiRenderer.make(&device, format)
    }
    let mut textures = GpuAtlas.make()
@@ -236,15 +278,29 @@ index 8bfdf56..fd7a862 100644
    let mut configuration = SurfaceConfiguration.make(&device, format, 1, 1)
    // A surface that can be read back takes the frame directly: the renderer copies what is
    // under a blurred or blended layer from it, instead of drawing the frame into a texture as
-@@ -2152,6 +2295,7 @@ effect fn renderLoop(
+@@ -2152,6 +2337,8 @@ effect fn renderLoop(
        _ => false
      }
      let mut windowCanvas = polling
 +    let workStart = run seconds(&mut clock)
++    let memWork = if settings.timed { threadMem() } else { ThreadMem { allocated: 0, freed: 0, footprint: 0.0 } }
      if !quitting && !polling {
        let hud = takeHud(shared)
        if hud >= 0 {
-@@ -2253,7 +2397,31 @@ effect fn renderLoop(
+@@ -2240,10 +2427,12 @@ effect fn renderLoop(
+       configuredHeight = job.height
+     }
+     let start = run seconds(&mut clock)
++    let memStart = if settings.timed { threadMem() } else { memWork }
+     let uploaded = run seconds(&mut clock)
+     let texture = run gpuSurface.getCurrentTexture()
+     let view = run texture.texture.createView(&TextureViewDescriptor.default())
+     let acquired = run seconds(&mut clock)
++    let memAcquired = if settings.timed { threadMem() } else { memWork }
+     let running = run placeMoves(&motions, acquired, &mut newer)
+     // The UI thread gets a frame and a half to hand over the next frame of a running move;
+     // once this thread draws alone it keeps the pace until a frame comes.
+@@ -2253,7 +2442,31 @@ effect fn renderLoop(
        renderer.reuseInstances()
      }
      held = true
@@ -277,7 +333,15 @@ index 8bfdf56..fd7a862 100644
        run renderer.drawReadable(
          &device,
          &queue,
-@@ -2300,6 +2468,30 @@ effect fn renderLoop(
+@@ -2278,6 +2491,7 @@ effect fn renderLoop(
+       )
+     }
+     let drawn = run seconds(&mut clock)
++    let memDrawn = if settings.timed { threadMem() } else { memWork }
+     let mut status: i32 = -1
+     if fresh && job.compare {
+       status = run checkFrame(
+@@ -2300,6 +2514,36 @@ effect fn renderLoop(
      placeLayers(&mut layered)
      run device.checkErrors()
      let presented = run seconds(&mut clock)
@@ -302,6 +366,12 @@ index 8bfdf56..fd7a862 100644
 +          readback: (readDone - completed) * 1000.0,
 +          prepare: (start - workStart) * 1000.0,
 +          completedAt: completed,
++          prepareAlloc: u64.toF64(memStart.allocated - memWork.allocated),
++          prepareKept: u64.toF64(memStart.allocated - memWork.allocated) - u64.toF64(memStart.freed - memWork.freed),
++          prepareFootprint: memStart.footprint - memWork.footprint,
++          encodeAlloc: u64.toF64(memDrawn.allocated - memAcquired.allocated),
++          encodeKept: u64.toF64(memDrawn.allocated - memAcquired.allocated) - u64.toF64(memDrawn.freed - memAcquired.freed),
++          encodeFootprint: memDrawn.footprint - memAcquired.footprint,
 +        },
 +      )
 +    }

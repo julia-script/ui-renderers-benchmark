@@ -1,0 +1,14 @@
+import silk.build.plan { Plan }
+import silk.build.step { sourcePath }
+
+// native/xbmem_shim.c: the memory-run readings (memprobe/libxbmem.dylib, found with dlsym).
+static fn plan() -> Plan {
+  let mut plan = Plan.empty()
+  if Intrinsic.targetOperatingSystem() == "darwin" {
+    plan = plan
+      |> Plan.compileNative("c", sourcePath("native/xbmem_shim.c"), &["-O2", "-Wall", "-Wextra", "-Werror", "-mmacosx-version-min=11.0"], &[])
+  }
+  return plan
+}
+
+pub const PLAN: Plan = plan()

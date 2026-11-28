@@ -59,21 +59,23 @@ index 0686a70..73e85dc 100644
              if let Some(force_width) = force_width {
                  apply_force_width_to_layout(&mut layout, force_width);
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 2875257..1b25c62 100644
+index 2875257..9fb4b2b 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -3742,7 +3742,10 @@ impl Window {
+@@ -3742,7 +3742,12 @@ impl Window {
  
          self.layout_engine.as_mut().unwrap().clear();
          self.text_system().finish_frame();
 +        let _t_fin = std::time::Instant::now();
++        let _m_fin = crate::bench_prof::mem::now();
          self.next_frame.finish(&mut self.rendered_frame);
 +        crate::bench_prof::SCENE_FINISH_NS
 +            .fetch_add(_t_fin.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++        crate::bench_prof::SCENE_FINISH_MEM.add_since(_m_fin);
  
          self.invalidator.set_phase(DrawPhase::Focus);
          let previous_focus_path = self.rendered_frame.focus_path();
-@@ -3935,7 +3938,11 @@ impl Window {
+@@ -3935,7 +3940,12 @@ impl Window {
          #[cfg(feature = "profiler")]
          let request_layout_start = Instant::now();
          let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
@@ -83,10 +85,11 @@ index 2875257..1b25c62 100644
 +            root_element.request_layout(self, cx)
 +        };
 +        let _bp_prepaint_start = std::time::Instant::now();
++        let _bp_prepaint_mem = crate::bench_prof::mem::now();
          #[cfg(feature = "profiler")]
          let prepaint_start = Instant::now();
          self.layout_engine
-@@ -3973,8 +3980,13 @@ impl Window {
+@@ -3973,8 +3983,15 @@ impl Window {
          }
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
@@ -94,13 +97,15 @@ index 2875257..1b25c62 100644
 +            _bp_prepaint_start.elapsed().as_nanos() as u64,
 +            std::sync::atomic::Ordering::Relaxed,
 +        );
++        crate::bench_prof::PREPAINT_MEM.add_since(_bp_prepaint_mem);
  
          // Now actually paint the elements.
 +        let _bp_paint_start = std::time::Instant::now();
++        let _bp_paint_mem = crate::bench_prof::mem::now();
          #[cfg(feature = "profiler")]
          let paint_start = Instant::now();
          self.invalidator.set_phase(DrawPhase::Paint);
-@@ -3995,6 +4007,10 @@ impl Window {
+@@ -3995,6 +4012,11 @@ impl Window {
  
          #[cfg(any(feature = "inspector", debug_assertions))]
          self.paint_inspector_hitbox(cx);
@@ -108,22 +113,25 @@ index 2875257..1b25c62 100644
 +            _bp_paint_start.elapsed().as_nanos() as u64,
 +            std::sync::atomic::Ordering::Relaxed,
 +        );
++        crate::bench_prof::PAINT_MEM.add_since(_bp_paint_mem);
  
          #[cfg(feature = "profiler")]
          self.window_profiler
 diff --git a/crates/gpui_apple/src/metal_renderer.rs b/crates/gpui_apple/src/metal_renderer.rs
+index 9b98a23..7a996de 100644
 --- a/crates/gpui_apple/src/metal_renderer.rs
 +++ b/crates/gpui_apple/src/metal_renderer.rs
-@@ -592,6 +592,8 @@
+@@ -592,6 +592,9 @@ impl MetalRenderer {
      }
  
      pub fn draw(&mut self, scene: &Scene) {
 +        let bench_draw_start = std::time::Instant::now();
++        let bench_draw_mem = gpui::bench_prof::mem::now();
 +        let mut bench_drawable_wait_ns = 0u64;
          let layer = match &self.layer {
              Some(l) => l.clone(),
              None => {
-@@ -610,7 +612,10 @@
+@@ -610,7 +613,10 @@ impl MetalRenderer {
                  drawable
              }
              DisplayLinkMode::Detached => {
@@ -135,7 +143,7 @@ diff --git a/crates/gpui_apple/src/metal_renderer.rs b/crates/gpui_apple/src/met
                      log::error!(
                          "failed to retrieve next drawable, drawable size: {:?}",
                          layer.drawableSize()
-@@ -636,6 +641,35 @@
+@@ -636,6 +642,35 @@ impl MetalRenderer {
              }
          };
  
@@ -171,7 +179,7 @@ diff --git a/crates/gpui_apple/src/metal_renderer.rs b/crates/gpui_apple/src/met
          if self.presents_with_transaction {
              command_buffer.commit();
              command_buffer.waitUntilScheduled();
-@@ -644,6 +678,11 @@
+@@ -644,6 +679,12 @@ impl MetalRenderer {
              command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
              command_buffer.commit();
          }
@@ -180,6 +188,7 @@ diff --git a/crates/gpui_apple/src/metal_renderer.rs b/crates/gpui_apple/src/met
 +            bench_total_ns.saturating_sub(bench_drawable_wait_ns),
 +            bench_drawable_wait_ns,
 +        );
++        gpui::bench_prof::GPU_ENCODE_MEM.add_since(bench_draw_mem);
      }
  
      fn render_frame(

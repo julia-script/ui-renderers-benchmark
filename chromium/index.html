@@ -201,16 +201,50 @@
     return msg;
   }
 
-  performance.mark("xb:dom_build:start");
-  const frag = document.createDocumentFragment();
-  for (let i = 0; i < data.initialCount; i++) {
-    frag.appendChild(makeMessage(data.messages[i]));
+  // Memory runs (?mem=1, run_chromium.mjs --memory): the page stops at each stage boundary and
+  // waits while the runner takes a memory dump; `after(stage, f)` is a plain call otherwise, so
+  // timing runs take the same path as before.
+  const MEM = new URLSearchParams(location.search).get("mem") === "1";
+  const stage = (name) => new Promise((r) => { window.__xbGo = r; document.title = "XB_MEM:" + name; });
+  const after = (name, f) => (MEM ? stage(name).then(f) : f());
+  const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+  function buildFrag() {
+    performance.mark("xb:dom_build:start");
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < data.initialCount; i++) {
+      frag.appendChild(makeMessage(data.messages[i]));
+    }
+    return frag;
   }
-  scroller.appendChild(frag);
-  performance.mark("xb:dom_build:end");
+  function attach(frag) {
+    scroller.appendChild(frag);
+    performance.mark("xb:dom_build:end");
+  }
 
   const mode = new URLSearchParams(location.search).get("mode") || "full";
 
+  if (!MEM) {
+    attach(buildFrag());
+    settle();
+  } else {
+    // blank → dom (the tree built detached: DOM + JS only) → layout (attached but hidden, style
+    // and layout forced, nothing to paint) → first_frame (shown: paint, raster, GPU) → scroll → stream.
+    stage("blank").then(() => {
+      const frag = buildFrag();
+      return stage("dom").then(() => {
+        scroller.style.visibility = "hidden";
+        attach(frag);
+        void scroller.scrollHeight;
+        return document.fonts.ready.then(raf2).then(() => stage("layout")).then(() => {
+          scroller.style.visibility = "";
+          settle();
+        });
+      });
+    });
+  }
+
+  function settle() {
   // Wait for fonts + images + 2 rAFs so initial render is completely settled
   Promise.all([
     document.fonts.ready,
@@ -246,7 +280,7 @@
           } else {
             requestAnimationFrame(() => {
               performance.mark("xb:scroll:end");
-              startStream();
+              after("scroll", startStream);
             });
           }
         }
@@ -314,16 +348,19 @@
           } else {
             requestAnimationFrame(() => {
               performance.mark("xb:stream:end");
-              window.__XB_DONE = true;
-              document.title = "XB_DONE";
+              after("stream", () => {
+                window.__XB_DONE = true;
+                document.title = "XB_DONE";
+              });
             });
           }
         }
 
-        requestAnimationFrame(runScroll);
+        after("first_frame", () => requestAnimationFrame(runScroll));
       });
     });
   });
+  }
 })();
 </script>
 </body>

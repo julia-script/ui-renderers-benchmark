@@ -21,7 +21,8 @@ use chat_common::{
     apply_stream_step, make_stream_message, parse_corpus,
 };
 use rune::compose::{Compositor, Frame};
-use rune::{App, AppSpec, FrameEncoded, FrameOutcome, Image, ImageCache, Tx, take_frame_phases};
+use chat_common::mem;
+use rune::{App, AppSpec, FrameEncoded, FrameOutcome, Image, ImageCache, Tx, take_frame_memory, take_frame_phases};
 
 use crate::{FAMILIES, FONTS, State, ms, view};
 
@@ -65,7 +66,15 @@ thread_local! {
     static DRIVER: RefCell<Option<Driver>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// Process memory at the first poll: setup done, the first frame not built yet.
+    static BEFORE_FIRST: std::cell::Cell<Option<mem::Sample>> = const { std::cell::Cell::new(None) };
+}
+
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+    if BEFORE_FIRST.get().is_none() {
+        BEFORE_FIRST.set(mem::read());
+    }
     // Keep the display link running: one frame per refresh while the workload lasts.
     tx.wake_after(Duration::ZERO);
     DRIVER.with_borrow_mut(|d| {
@@ -181,6 +190,11 @@ impl Compositor<State> for TimedFrame {
 #[derive(Clone, Copy, Default)]
 struct Sample {
     phases: [f64; 6],
+    /// Memory runs: (bytes allocated, bytes kept) on the UI thread per phase (view, commit,
+    /// layout, text, paint, apply), then the frame's update and encode spans.
+    mem: [(u64, i64); 8],
+    /// Memory runs: (allocated, kept) while the hook waited for the GPU.
+    gpu_wait_mem: (u64, i64),
     /// `FrameEncoded::update_ms`: from the frame's start (drawable acquired) until built.
     update_ms: f64,
     /// `FrameEncoded::encode_ms`: uploads, prepare, encode and submit (CPU).
@@ -204,6 +218,11 @@ struct Results {
     initial_start: Option<Instant>,
     initial_done: Option<Instant>,
     initial_counts: (u32, u64),
+    /// Memory runs: process readings before the first frame (first poll) and after it (GPU done).
+    initial_mem: Option<(mem::Sample, mem::Sample)>,
+    /// Memory runs: process readings after the last scroll and stream frames.
+    scroll_end: Option<mem::Sample>,
+    stream_end: Option<mem::Sample>,
     scroll: Vec<Sample>,
     stream: Vec<Sample>,
     stray: usize,
@@ -216,14 +235,23 @@ struct Launch {
     t_run: Instant,
     corpus_parse_ms: f64,
     image_decode_ms: f64,
+    /// Memory runs: (allocated, kept) for the corpus parse (this thread) and the image decode
+    /// (process-wide: decoding runs on Rune's decoder threads while this one waits).
+    corpus_parse_mem: mem::Acc,
+    image_decode_mem: mem::Acc,
+    /// Process reading when `App::run` starts (runtime setup is measured from it to the first poll).
+    at_run: Option<mem::Sample>,
 }
 
 pub fn run() {
     let t_start = Instant::now();
+    let m_parse = mem::Mark::now();
     let all = parse_corpus();
     let initial_msgs = all[..INITIAL_MESSAGES].to_vec();
     let extra = all[INITIAL_MESSAGES..].to_vec();
     let corpus_parse_ms = ms(t_start.elapsed());
+    let corpus_parse_mem = m_parse.since();
+    let g_img = mem::read();
 
     // Decoded before the window opens, so the first frame draws them (decoding is off-thread).
     let t_img = Instant::now();
@@ -233,6 +261,10 @@ pub fn run() {
         p.wait().expect("bundled picture decodes");
     }
     let image_decode_ms = ms(t_img.elapsed());
+    let image_decode_mem = match (g_img, mem::read()) {
+        (Some(a), Some(b)) => mem::Acc { alloc: b.allocated - a.allocated, kept: b.live - a.live, blocks: b.blocks - a.blocks },
+        _ => mem::Acc::default(),
+    };
 
     DRIVER.with_borrow_mut(|d| {
         *d = Some(Driver { pending: None, applied: Some(Step::Initial), extra, next_extra: 0, stream_id: 9000 });
@@ -260,16 +292,19 @@ pub fn run() {
         .init(move || state)
         .compositor(TimedFrame(gpu.clone()));
     let handle = app.handle();
-    let mut launch = Launch { t_start, t_run: t_start, corpus_parse_ms, image_decode_ms };
+    let mut launch = Launch { t_start, t_run: t_start, corpus_parse_ms, image_decode_ms, corpus_parse_mem, image_decode_mem, at_run: None };
     let hook_gpu = gpu.clone();
     let hook_results = results.clone();
     let _ = take_frame_phases();
+    let _ = take_frame_memory();
+    launch.at_run = mem::read();
     launch.t_run = Instant::now();
     let app = app.on_frame_encoded(move |fe: &FrameEncoded| {
         if fe.outcome() != FrameOutcome::Drawn {
             return;
         }
         let t_hook = Instant::now();
+        let m_wait = mem::Mark::now();
         let g = hook_gpu.borrow();
         let Some(device) = g.device.clone() else { return };
         let ts = g.timestamps.as_ref().filter(|_| g.wrote);
@@ -278,6 +313,7 @@ pub fn run() {
         }
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let t_done = Instant::now();
+        let gpu_wait_mem = m_wait.since();
         let gpu_exec_ms = ts.map(|t| {
             let ticks: Vec<u64> = {
                 let view = t.read.slice(..).get_mapped_range().expect("mapped timestamps");
@@ -287,11 +323,14 @@ pub fn run() {
             ticks[1].saturating_sub(ticks[0]) as f64 * t.period / 1e6
         });
         let p = take_frame_phases();
+        let m = take_frame_memory();
         let mut r = hook_results.borrow_mut();
         r.refresh_hz = fe.refresh_hz().or(r.refresh_hz);
         let start = fe.started().unwrap_or(fe.at());
         let sample = Sample {
             phases: [p[0], p[1], p[2], p[3], p[4], p[5]],
+            mem: m,
+            gpu_wait_mem: (gpu_wait_mem.alloc, gpu_wait_mem.kept),
             update_ms: fe.update_ms().unwrap_or(0.0),
             encode_ms: fe.encode_ms().unwrap_or(0.0),
             present_ms: ms(t_hook.saturating_duration_since(fe.at())),
@@ -313,10 +352,17 @@ pub fn run() {
                 r.initial_start = Some(start);
                 r.initial_done = Some(t_done);
                 r.initial_counts = (g.shaped, g.rasterized);
+                r.initial_mem = BEFORE_FIRST.get().zip(mem::read());
             }
-            Step::Scroll(_) => r.scroll.push(sample),
+            Step::Scroll(_) => {
+                r.scroll.push(sample);
+                r.scroll_end = mem::read();
+            }
             Step::PrepStream => {}
-            Step::Stream(_) => r.stream.push(sample),
+            Step::Stream(_) => {
+                r.stream.push(sample);
+                r.stream_end = mem::read();
+            }
         }
         if std::env::var_os("RUNE_BENCH_DEBUG").is_some() {
             eprintln!("{step:?}: total {:.2} ms, gpu {:?}, phases {:?}", sample.total_ms, sample.gpu_exec_ms, &sample.phases);
@@ -356,8 +402,47 @@ fn mark_gap(marks: &[(&'static str, f64)], from: &str, to: &str) -> Option<f64> 
     Some((at(to)? - at(from)?).max(0.0))
 }
 
-fn section(out: &mut String, s: &[Sample], gpu_exec: bool) {
+/// `"<key>_alloc_kb"` and `"<key>_kept_kb"` lines, in memory runs.
+fn mem_keys(out: &mut String, key: &str, alloc: f64, kept: f64) {
+    if mem::enabled() {
+        out.push_str(&format!("    \"{key}_alloc_kb\": {:.2},\n    \"{key}_kept_kb\": {:.2},\n", alloc / 1024.0, kept / 1024.0));
+    }
+}
+
+/// The memory counterparts of a section's phases, derived as the timings are: update and tree
+/// build = commit − layout, layout_pure = layout − text.
+fn mem_phases(out: &mut String, m: &dyn Fn(&dyn Fn(&Sample) -> (u64, i64)) -> (f64, f64), tree_key: &str) {
+    let ph = |i: usize| move |x: &Sample| x.mem[i];
+    let d = |a: usize, b: usize| move |x: &Sample| (x.mem[a].0.saturating_sub(x.mem[b].0), x.mem[a].1 - x.mem[b].1);
+    let w = |out: &mut String, k: &str, v: (f64, f64)| mem_keys(out, k, v.0, v.1);
+    w(out, "view", m(&ph(0)));
+    w(out, tree_key, m(&d(1, 2)));
+    w(out, "text_shape", m(&ph(3)));
+    w(out, "layout_total", m(&ph(2)));
+    w(out, "layout_pure", m(&d(2, 3)));
+    w(out, "paint_prep", m(&ph(4)));
+    w(out, "apply", m(&ph(5)));
+    w(out, "cpu_build", m(&ph(6)));
+    w(out, "gpu_encode", m(&ph(7)));
+    w(out, "gpu_wait", m(&|x| x.gpu_wait_mem));
+}
+
+/// Heap live/peak and footprint/peak (MB) as read at the end of a section.
+fn totals(out: &mut String, m: Option<mem::Sample>) {
+    if let Some(m) = m {
+        let mb = |b: f64| b / 1048576.0;
+        out.push_str(&format!(
+            "    \"heap_live_mb\": {:.3},\n    \"heap_peak_mb\": {:.3},\n    \"footprint_mb\": {:.3},\n    \"footprint_peak_mb\": {:.3},\n",
+            mb(m.live as f64), mb(m.peak as f64), mb(m.footprint as f64), mb(m.footprint_peak as f64)
+        ));
+    }
+}
+
+fn section(out: &mut String, s: &[Sample], gpu_exec: bool, end: Option<mem::Sample>) {
     let n = |f: &dyn Fn(&Sample) -> f64| mean(s, f);
+    let nm = |f: &dyn Fn(&Sample) -> (u64, i64)| (mean(s, |x: &Sample| f(x).0 as f64), mean(s, |x: &Sample| f(x).1 as f64));
+    mem_phases(out, &nm, "update");
+    totals(out, end);
     out.push_str(&format!("    \"update_ms\": {:.4},\n", n(&|x| (x.phases[1] - x.phases[2]).max(0.0))));
     out.push_str("    \"style_ms\": 0.0,\n");
     out.push_str(&format!("    \"text_shape_ms\": {:.4},\n", n(&|x| x.phases[3])));
@@ -411,6 +496,20 @@ fn print_json(l: &Launch, g: &Gpu, r: &Results) {
     o.push_str(&marks.iter().map(|(n, t)| format!("{n:?}: {t:.3}")).collect::<Vec<_>>().join(", "));
     o.push_str("},\n");
     o.push_str("  \"initial\": {\n");
+    let one = |f: &dyn Fn(&Sample) -> (u64, i64)| { let v = f(&i); (v.0 as f64, v.1 as f64) };
+    mem_phases(&mut o, &one, "tree_build");
+    mem_keys(&mut o, "corpus_parse", l.corpus_parse_mem.alloc as f64, l.corpus_parse_mem.kept as f64);
+    mem_keys(&mut o, "image_decode", l.image_decode_mem.alloc as f64, l.image_decode_mem.kept as f64);
+    if let (Some(a), Some((b, c))) = (l.at_run, r.initial_mem) {
+        // Process-wide: window, device, renderer and text system are made across several threads.
+        // Fonts load inside this span, so it includes font_load.
+        mem_keys(&mut o, "runtime_setup", (b.allocated - a.allocated) as f64, (b.live - a.live) as f64);
+        let mb = |x: f64| x / 1048576.0;
+        o.push_str(&format!("    \"first_frame_footprint_mb\": {:.3},\n", mb(c.footprint as f64 - b.footprint as f64)));
+        o.push_str(&format!("    \"first_frame_heap_kept_mb\": {:.3},\n", mb((c.live - b.live) as f64)));
+        o.push_str(&format!("    \"setup_footprint_mb\": {:.3},\n", mb(b.footprint as f64)));
+    }
+    totals(&mut o, r.initial_mem.map(|m| m.1));
     o.push_str(&format!("    \"corpus_parse_ms\": {:.4},\n", l.corpus_parse_ms));
     o.push_str(&format!("    \"font_load_ms\": {:.4},\n", font_load_ms));
     o.push_str(&format!("    \"image_decode_ms\": {:.4},\n", l.image_decode_ms));
@@ -436,10 +535,10 @@ fn print_json(l: &Launch, g: &Gpu, r: &Results) {
     o.push_str(&format!("    \"cold_total_ms\": {:.4}\n", cold_total_ms));
     o.push_str("  },\n");
     o.push_str("  \"scroll_per_frame\": {\n");
-    section(&mut o, &r.scroll, gpu_exec);
+    section(&mut o, &r.scroll, gpu_exec, r.scroll_end);
     o.push_str("  },\n");
     o.push_str("  \"stream_per_frame\": {\n");
-    section(&mut o, &r.stream, gpu_exec);
+    section(&mut o, &r.stream, gpu_exec, r.stream_end);
     o.push_str("  }\n");
     o.push_str("}\n");
     let mut out = std::io::stdout().lock();
